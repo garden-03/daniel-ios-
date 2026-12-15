@@ -29,8 +29,6 @@ struct DeskView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                dashboardHeader
-                Divider().overlay(Color.white.opacity(0.15))
                 DeskWebView(model: webModel)
             }
             .background(Color.black)
