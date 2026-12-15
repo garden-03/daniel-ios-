@@ -4,19 +4,11 @@ struct ContentView: View {
     var body: some View {
         TabView {
             DeskView()
-                .tabItem {
-                    Label("데스크", systemImage: "chart.line.uptrend.xyaxis")
-                }
-
+                .tabItem { Label("데스크", systemImage: "chart.line.uptrend.xyaxis") }
             MarketView()
-                .tabItem {
-                    Label("시세", systemImage: "list.bullet.rectangle")
-                }
-
+                .tabItem { Label("시세", systemImage: "list.bullet.rectangle") }
             SettingsView()
-                .tabItem {
-                    Label("설정", systemImage: "gearshape")
-                }
+                .tabItem { Label("설정", systemImage: "gearshape") }
         }
         .tint(.green)
         .background(Color.black)
@@ -24,73 +16,41 @@ struct ContentView: View {
 }
 
 struct DeskView: View {
-    @StateObject private var webModel = DeskWebModel()
-
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                DeskWebView(model: webModel)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 16) {
+                    HStack(spacing: 12) {
+                        Image("Avatar")
+                            .resizable().scaledToFill()
+                            .frame(width: 56, height: 56)
+                            .clipShape(Circle())
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Daniel").font(.title2.bold()).foregroundColor(.white)
+                            Text("다니엘 최종 판단 · 풀 시드 · 손절 -5% · 복리")
+                                .font(.caption).foregroundColor(.gray)
+                        }
+                        Spacer()
+                        Text("가상 머니").font(.caption).foregroundColor(.green)
+                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("트레이딩 데스크").font(.headline).foregroundColor(.white)
+                        Text("메이저 16개 · 전 시간봉 · SMC 지표 전부 · 청산맵 · 고래 흐름")
+                            .font(.subheadline).foregroundColor(.gray)
+                        Text("신호가 뜨면 다니엘이 최종 승인/거절해. 수익 상한 없이 추적 손절로만 보호해.")
+                            .font(.subheadline).foregroundColor(.gray)
+                    }
+                    .padding()
+                    .background(Color.white.opacity(0.06))
+                    .cornerRadius(16)
+                    MarketView()
+                        .frame(minHeight: 520)
+                }
+                .padding()
             }
             .background(Color.black)
             .navigationTitle("Daniel")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItemGroup(placement: .navigationBarTrailing) {
-                    Button {
-                        webModel.goBack()
-                    } label: {
-                        Image(systemName: "chevron.left")
-                    }
-                    .disabled(!webModel.canGoBack)
-
-                    Button {
-                        webModel.reload()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-
-                    Button {
-                        webModel.openHome()
-                    } label: {
-                        Image(systemName: "house")
-                    }
-                }
-            }
         }
-    }
-
-    private var dashboardHeader: some View {
-        HStack(spacing: 12) {
-            Image("Avatar")
-                .resizable()
-                .scaledToFill()
-                .frame(width: 52, height: 52)
-                .clipShape(Circle())
-                .overlay(Circle().stroke(Color.white.opacity(0.2), lineWidth: 1))
-
-            VStack(alignment: .leading, spacing: 4) {
-                Text("Daniel")
-                    .font(.headline)
-                    .foregroundColor(.white)
-                Text("자산 · 포지션 · 미실현 PnL은 아래 데스크에서 실시간으로 확인해")
-                    .font(.caption)
-                    .foregroundColor(.gray)
-                    .lineLimit(2)
-            }
-
-            Spacer()
-
-            VStack(alignment: .trailing, spacing: 4) {
-                Text("가상 머니")
-                    .font(.caption2)
-                    .foregroundColor(.green)
-                Text("매분 평가")
-                    .font(.caption2)
-                    .foregroundColor(.gray)
-            }
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
-        .background(Color.black)
     }
 }
