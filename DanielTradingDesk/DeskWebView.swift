@@ -95,9 +95,9 @@ struct DeskWebView: UIViewRepresentable {
                 var els=[].slice.call(document.querySelectorAll('a,button,[role=button],div,span'));
                 var card=els.find(function(e){var t=(e.textContent||'').trim();return t.startsWith('Daniel')&&t.includes('공간');});
                 if(card){card.click();clearInterval(timer);return;}
-                var nav=els.find(function(e){var t=(e.textContent||'').trim();return t==='공간'||t==='Spaces';});
+                var nav=els.find(function(e){var a=(e.getAttribute&& (e.getAttribute('aria-label')||''));var t=(e.textContent||'').trim();return a.includes('공간')||a.includes('Space')||t==='공간'||t==='Spaces';});
                 if(nav)nav.click();
-                if(tries>60)clearInterval(timer);
+                if(tries>80)clearInterval(timer);
               },500);
             })();
             """
