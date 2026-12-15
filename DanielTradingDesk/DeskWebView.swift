@@ -92,7 +92,7 @@ struct DeskWebView: UIViewRepresentable {
               var timer=setInterval(function(){
                 tries++;
                 var els=[].slice.call(document.querySelectorAll('a,button,[role=button],div'));
-                var card=els.find(function(e){return e.textContent && e.textContent.trim().startsWith('Daniel') && e.textContent.includes('공간');});
+                var card=els.find(function(e){return e.textContent && e.textContent.trim().startsWith('Daniel');});
                 if(card){card.click();clearInterval(timer);return;}
                 if(tries>40)clearInterval(timer);
               },500);
