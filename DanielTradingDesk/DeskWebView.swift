@@ -24,7 +24,12 @@ final class DeskWebModel: ObservableObject {
 
     func loadHomeIfNeeded() {
         if webView.url == nil {
-            webView.load(URLRequest(url: homeURL))
+            if let saved = UserDefaults.standard.string(forKey: "deskURL"),
+               let url = URL(string: saved) {
+                webView.load(URLRequest(url: url))
+            } else {
+                webView.load(URLRequest(url: homeURL))
+            }
         }
     }
 
@@ -78,6 +83,22 @@ struct DeskWebView: UIViewRepresentable {
                 self.model.isLoading = false
                 self.model.canGoBack = webView.canGoBack
             }
+            if let url = webView.url, url.absoluteString.contains("smc-jadongmaemae-baegteseuteu") {
+                UserDefaults.standard.set(url.absoluteString, forKey: "deskURL")
+            }
+            let js = """
+            (function(){
+              var tries=0;
+              var timer=setInterval(function(){
+                tries++;
+                var els=[].slice.call(document.querySelectorAll('a,button,[role=button],div'));
+                var card=els.find(function(e){return e.textContent && e.textContent.trim().startsWith('Daniel') && e.textContent.includes('공간');});
+                if(card){card.click();clearInterval(timer);return;}
+                if(tries>40)clearInterval(timer);
+              },500);
+            })();
+            """
+            webView.evaluateJavaScript(js, completionHandler: nil)
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
