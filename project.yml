@@ -1,0 +1,34 @@
+name: DanielTradingDesk
+options:
+  bundleIdPrefix: com.daniel
+  deploymentTarget:
+    iOS: "16.0"
+targets:
+  DanielTradingDesk:
+    type: application
+    platform: iOS
+    sources:
+      - DanielTradingDesk
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.daniel.tradingdesk
+        PRODUCT_NAME: DanielTradingDesk
+        MARKETING_VERSION: "1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_KEY_CFBundleDisplayName: "Daniel"
+        INFOPLIST_KEY_UILaunchStoryboardName: ""
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGNING_ALLOWED: "NO"
+        CODE_SIGNING_REQUIRED: "NO"
+    info:
+      path: DanielTradingDesk/Info.plist
+      properties:
+        CFBundleDisplayName: Daniel
+        UILaunchStoryboardName: ""
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: false
