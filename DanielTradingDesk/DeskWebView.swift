@@ -88,13 +88,16 @@ struct DeskWebView: UIViewRepresentable {
             }
             let js = """
             (function(){
+              if(location.href.includes('smc-jadongmaemae-baegteseuteu'))return;
               var tries=0;
               var timer=setInterval(function(){
                 tries++;
-                var els=[].slice.call(document.querySelectorAll('a,button,[role=button],div'));
-                var card=els.find(function(e){return e.textContent && e.textContent.trim().startsWith('Daniel');});
+                var els=[].slice.call(document.querySelectorAll('a,button,[role=button],div,span'));
+                var card=els.find(function(e){var t=(e.textContent||'').trim();return t.startsWith('Daniel')&&t.includes('공간');});
                 if(card){card.click();clearInterval(timer);return;}
-                if(tries>40)clearInterval(timer);
+                var nav=els.find(function(e){var t=(e.textContent||'').trim();return t==='공간'||t==='Spaces';});
+                if(nav)nav.click();
+                if(tries>60)clearInterval(timer);
               },500);
             })();
             """
