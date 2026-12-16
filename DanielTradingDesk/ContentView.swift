@@ -1,5 +1,81 @@
 import SwiftUI
 import UserNotifications
+import AVFoundation
+import UIKit
+
+// MARK: - 움직이는 다니엘 아바타
+
+struct AnimatedAvatar: View {
+    var size: CGFloat = 40
+
+    var body: some View {
+        Group {
+            if Bundle.main.url(forResource: "daniel", withExtension: "mp4") != nil {
+                LoopingVideoView()
+            } else {
+                Image("Avatar").resizable().scaledToFill()
+            }
+        }
+        .frame(width: size, height: size)
+        .background(Color.black)
+        .clipShape(Circle())
+    }
+}
+
+private struct LoopingVideoView: UIViewRepresentable {
+    final class Coordinator {
+        var player: AVQueuePlayer?
+        var looper: AVPlayerLooper?
+        var layer: AVPlayerLayer?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    final class PlayerView: UIView {
+        var playerLayer: AVPlayerLayer?
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            playerLayer?.frame = bounds
+        }
+    }
+
+    func makeUIView(context: Context) -> UIView {
+        let view = PlayerView()
+        view.backgroundColor = .black
+        view.clipsToBounds = true
+        guard let url = Bundle.main.url(forResource: "daniel", withExtension: "mp4") else { return view }
+        let item = AVPlayerItem(url: url)
+        let player = AVQueuePlayer(playerItem: item)
+        player.isMuted = true
+        player.volume = 0
+        player.actionAtItemEnd = .none
+        let looper = AVPlayerLooper(player: player, templateItem: item)
+        let layer = AVPlayerLayer(player: player)
+        layer.videoGravity = .resizeAspectFill
+        layer.backgroundColor = UIColor.black.cgColor
+        view.playerLayer = layer
+        view.layer.addSublayer(layer)
+        context.coordinator.player = player
+        context.coordinator.looper = looper
+        context.coordinator.layer = layer
+        player.play()
+        return view
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        context.coordinator.layer?.frame = uiView.bounds
+        if context.coordinator.player?.timeControlStatus != .playing {
+            context.coordinator.player?.play()
+        }
+    }
+
+    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
+        coordinator.player?.pause()
+        coordinator.looper = nil
+        coordinator.player = nil
+        coordinator.layer = nil
+    }
+}
 
 // MARK: - 모델
 
@@ -421,6 +497,18 @@ struct AccountState {
     var dailyPnl: [String: Double] = [:]
     var decisions: [String] = []
     var synced: Bool = false
+    var posDirection: String = ""
+    var posLeverage: Double = 0
+    var posQty: Double = 0
+    var posAvg: Double = 0
+    var posMark: Double = 0
+    var posLiq: Double = 0
+    var posMargin: Double = 0
+    var posStop: Double = 0
+    var posNotional: Double = 0
+    var posRoe: Double = 0
+    var posOpenedAt: String = ""
+    var hasPosition: Bool { positionSymbol != nil }
 }
 
 enum AccountService {
@@ -484,6 +572,17 @@ enum AccountService {
                 ]
                 st.unrealizedPnl = num(pos, ["unrealizedPnl", "pnl", "upnl"]) ?? st.unrealizedPnl
                 st.usedMargin = num(pos, ["margin", "usedMargin"]) ?? st.usedMargin
+                st.posDirection = dir
+                st.posLeverage = num(pos, ["leverage", "lev"]) ?? 0
+                st.posQty = num(pos, ["quantity", "qty", "size", "amount"]) ?? 0
+                st.posAvg = num(pos, ["avgEntryPrice", "averageEntryPrice", "entryPrice", "avgPrice"]) ?? 0
+                st.posMark = num(pos, ["markPrice", "lastPrice", "currentPrice"]) ?? 0
+                st.posLiq = num(pos, ["liquidationPrice", "liqPrice", "estimatedLiquidationPrice"]) ?? 0
+                st.posMargin = num(pos, ["margin", "usedMargin"]) ?? 0
+                st.posStop = num(pos, ["stopPrice", "stopLossPrice", "stop", "trailingStopPrice"]) ?? 0
+                st.posNotional = num(pos, ["notional", "notionalAmount", "positionValue"]) ?? (st.posQty * st.posAvg)
+                st.posRoe = num(pos, ["roePct", "netRoePct", "roe"]) ?? (st.posMargin > 0 ? st.unrealizedPnl / st.posMargin * 100 : 0)
+                st.posOpenedAt = str(pos, ["openedAt", "entryTime", "createdAt", "holdingTime"]) ?? 
             }
         }
         let fillRows = array(root, ["fills", "fillHistory", "trades", "history"])
@@ -611,8 +710,8 @@ struct ContentView: View {
     private func tabButton(_ index: Int, _ title: String, _ icon: String) -> some View {
         Button { tab = index } label: {
             VStack(spacing: 3) {
-                Image(systemName: icon).font(.system(size: 18))
-                Text(title).font(.caption2)
+                Image(systemName: icon).font(.system(size: 16))
+                Text(title).font(.system(size: 10))
             }
             .foregroundColor(tab == index ? teal : .gray)
             .frame(maxWidth: .infinity)
@@ -630,6 +729,7 @@ struct ContentView: View {
                 case 3: SignalTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account)
                 case 4: AnalysisTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account)
                 case 5: NewsTab(signalText: signalText, lastEval: lastEval, account: account)
+                case 6: DanielChatTab(signalText: signalText, lastEval: lastEval, account: account)
                 default: SettingsView()
                 }
             }
@@ -641,7 +741,8 @@ struct ContentView: View {
                 tabButton(3, "신호", "waveform.path.ecg")
                 tabButton(4, "분석", "chart.bar.xaxis")
                 tabButton(5, "뉴스", "newspaper")
-                tabButton(6, "설정", "gearshape")
+                tabButton(6, "다니엘", "bubble.left.and.bubble.right.fill")
+                tabButton(7, "설정", "gearshape")
             }
             .padding(.top, 8)
             .background(Color(white: 0.08))
@@ -653,6 +754,9 @@ struct ContentView: View {
             var prevPrices: [String: Double] = [:]
             while !Task.isCancelled {
                 if let fetchedAccount = await AccountService.fetch() {
+                    if let latest = fetchedAccount.decisions.first, latest != account.decisions.first, account.synced {
+                        NotifyService.send(title: "다니엘 판단", body: latest, id: "decision-\(latest.hashValue)")
+                    }
                     account = fetchedAccount
                     if !userPickedSymbol, let posSym = fetchedAccount.positionSymbol, posSym != symbol {
                         autoSettingSymbol = true
@@ -699,10 +803,7 @@ struct DeskHeader: View {
     var body: some View {
         VStack(spacing: 10) {
             HStack(spacing: 10) {
-                Image("Avatar")
-                    .resizable().scaledToFill()
-                    .frame(width: 40, height: 40)
-                    .clipShape(Circle())
+                AnimatedAvatar(size: 40)
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text("Daniel").font(.headline.bold()).foregroundColor(.white)
@@ -712,7 +813,7 @@ struct DeskHeader: View {
                             .background(teal.opacity(0.15)).cornerRadius(6)
                             .lineLimit(1)
                     }
-                    Text("● 실행 중 · 관망\(lastEvalText) · 앱을 닫아도 매분 평가")
+                    Text("● 실행 중 · \(account.hasPosition ? "포지션 보유 중 · \(account.positionText)" : "관망")\(lastEvalText) · 앱을 닫아도 매분 평가")
                         .font(.caption2).foregroundColor(.gray)
                 }
                 Spacer()
@@ -741,7 +842,7 @@ struct DeskHeader: View {
 
     private func accountCell(title: String, value: String, sub: String) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.caption2).foregroundColor(.gray)
+            Text(title).font(.system(size: 10)).foregroundColor(.gray)
             Text(value).font(.subheadline.bold()).foregroundColor(.white).monospacedDigit()
             Text(sub).font(.caption2).foregroundColor(.gray)
         }
@@ -988,6 +1089,10 @@ struct CandleChartView: View {
     var showSMC: Bool = true
     var showEMA: Bool = true
     var showWhale: Bool = true
+    @State private var offsetCandles: Int = 0
+    @State private var visibleTarget: Int = 90
+    @State private var dragStartOffset: Int = 0
+    @State private var pinchStartVisible: Int = 90
 
     var body: some View {
         Canvas { context, size in
@@ -995,9 +1100,11 @@ struct CandleChartView: View {
                 context.draw(Text("캔들 불러오는 중").foregroundColor(.gray), at: CGPoint(x: size.width / 2, y: size.height / 2))
                 return
             }
-            let visibleCount = min(90, candles.count)
-            let start = candles.count - visibleCount
-            let visible = Array(candles.suffix(visibleCount))
+            let visibleCount = min(max(visibleTarget, 20), candles.count)
+            let maxOffset = max(candles.count - visibleCount, 0)
+            let clampedOffset = min(max(offsetCandles, 0), maxOffset)
+            let start = candles.count - visibleCount - clampedOffset
+            let visible = Array(candles[start..<(start + visibleCount)])
             let maxPrice = visible.map { $0.high }.max() ?? 1
             let minPrice = visible.map { $0.low }.min() ?? 0
             let range = max(maxPrice - minPrice, maxPrice * 0.0001)
@@ -1118,6 +1225,36 @@ struct CandleChartView: View {
                 context.draw(Text(fmtPrice(last.close)).font(.system(size: 9).bold()).foregroundColor(.black),
                              at: CGPoint(x: size.width - 34, y: lastY))
             }
+            if offsetCandles > 0 {
+                context.draw(Text("과거 \(offsetCandles)캔들 · 더블탭 리셋").font(.system(size: 9).bold()).foregroundColor(.yellow),
+                             at: CGPoint(x: 70, y: 10))
+            }
+        }
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 8)
+                .onChanged { value in
+                    // 우로 끌면 과거, 좌로 끌면 최신. 세로 이동이 크면 무시해 페이지 스크롤과 구분
+                    guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                    let candleWidth: CGFloat = 4
+                    let delta = Int(value.translation.width / candleWidth)
+                    offsetCandles = min(max(dragStartOffset + delta, 0), max(candles.count - 20, 0))
+                }
+                .onEnded { _ in dragStartOffset = offsetCandles }
+        )
+        .simultaneousGesture(
+            MagnificationGesture()
+                .onChanged { scale in
+                    let next = Int(Double(pinchStartVisible) / Double(scale))
+                    visibleTarget = min(max(next, 20), 300)
+                }
+                .onEnded { _ in pinchStartVisible = visibleTarget }
+        )
+        .onTapGesture(count: 2) {
+            offsetCandles = 0
+            dragStartOffset = 0
+            visibleTarget = 90
+            pinchStartVisible = 90
         }
     }
 }
@@ -1172,33 +1309,7 @@ struct PositionTab: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     DeskHeader(signalText: signalText, lastEval: lastEval, account: account)
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text("포지션").font(.headline).foregroundColor(.white)
-                        HStack {
-                            Text(account.positionRows.isEmpty ? "열린 포지션 없음 · 관망 중" : account.positionText)
-                                .foregroundColor(account.positionRows.isEmpty ? .gray : .white)
-                            Spacer()
-                            Text(account.synced ? "실시간" : "다음 신호 대기").font(.caption).foregroundColor(teal)
-                        }
-                        ForEach(Array(account.positionRows.enumerated()), id: \.offset) { _, item in
-                            row(item.0, item.1)
-                        }
-                        Divider().background(Color.gray.opacity(0.4))
-                        row("자산", fmtMoney(account.equity))
-                        row("가용 잔고", fmtMoney(account.available))
-                        row("사용 증거금", fmtMoney(account.usedMargin))
-                        row("미실현 PnL", fmtSignedMoney(account.unrealizedPnl))
-                        row("실현 PnL", fmtSignedMoney(account.realizedPnl))
-                        row("누적 수수료", fmtMoney(account.fees))
-                        row("진입 방식", "풀 시드 · 다니엘 최종 승인")
-                        row("레버리지", "BTC·ETH 25배 / SOL·XRP 20배 / 나머지 15배")
-                        row("손절", "포지션 ROE -5% (레버리지 기준)")
-                        row("익절", "상한 없음 · +1R부터 본전/추적 손절")
-                        row("복리", "자산이 늘고 줄면 다음 수량 재계산")
-                    }
-                    .padding(14)
-                    .background(Color.white.opacity(0.05))
-                    .cornerRadius(14)
+                    positionCard
 
                     PnlCalendarView(dailyPnl: account.dailyPnl)
 
@@ -1237,6 +1348,74 @@ struct PositionTab: View {
             .background(Color.black)
             .navigationTitle("포지션")
             .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    private var pnlColor: Color { account.unrealizedPnl >= 0 ? .green : .red }
+
+    private var positionCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            if account.hasPosition {
+                HStack(spacing: 8) {
+                    Text("\(account.positionSymbol ?? "")USDT")
+                        .font(.title3.bold()).foregroundColor(.white)
+                    Text(account.posDirection)
+                        .font(.caption.bold()).foregroundColor(.black)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(account.posDirection == "롱" ? Color.green : Color.red)
+                        .cornerRadius(5)
+                    Text("\(Int(account.posLeverage))x")
+                        .font(.caption.bold()).foregroundColor(teal)
+                        .padding(.horizontal, 7).padding(.vertical, 3)
+                        .background(teal.opacity(0.15)).cornerRadius(5)
+                    Spacer()
+                    Text("실시간").font(.caption).foregroundColor(teal)
+                }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("미실현 PnL").font(.caption).foregroundColor(.gray)
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(fmtSignedMoney(account.unrealizedPnl))
+                            .font(.system(size: 30, weight: .heavy)).foregroundColor(pnlColor).monospacedDigit()
+                        Text(String(format: "%+.2f%%", account.posRoe))
+                            .font(.headline.bold()).foregroundColor(pnlColor).monospacedDigit()
+                    }
+                }
+                LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 10) {
+                    gridCell("수량", AccountService.fmtNum(account.posQty))
+                    gridCell("평단가", AccountService.fmtNum(account.posAvg))
+                    gridCell("현재가", AccountService.fmtNum(account.posMark))
+                    gridCell("청산가", account.posLiq > 0 ? AccountService.fmtNum(account.posLiq) : "-")
+                    gridCell("증거금", fmtMoney(account.posMargin))
+                    gridCell("손절가", account.posStop > 0 ? AccountService.fmtNum(account.posStop) : "-")
+                    gridCell("명목금액", fmtMoney(account.posNotional))
+                    gridCell("보유시간", account.posOpenedAt.isEmpty ? "-" : account.posOpenedAt)
+                }
+            } else {
+                HStack {
+                    Text("열린 포지션 없음 · 관망 중").foregroundColor(.gray)
+                    Spacer()
+                    Text(account.synced ? "실시간" : "다음 신호 대기").font(.caption).foregroundColor(teal)
+                }
+            }
+            Divider().background(Color.gray.opacity(0.4))
+            LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 10) {
+                gridCell("자산", fmtMoney(account.equity))
+                gridCell("가용 잔고", fmtMoney(account.available))
+                gridCell("실현 PnL", fmtSignedMoney(account.realizedPnl))
+                gridCell("누적 수수료", fmtMoney(account.fees))
+            }
+            Text("풀 시드 · 다니엘 최종 승인 · 손절 ROE -5% · 익절 상한 없음 · 복리")
+                .font(.caption2).foregroundColor(.gray)
+        }
+        .padding(14)
+        .background(Color.white.opacity(0.05))
+        .cornerRadius(14)
+    }
+
+    private func gridCell(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.caption2).foregroundColor(.gray)
+            Text(value).font(.subheadline.bold()).foregroundColor(.white).monospacedDigit().lineLimit(1)
         }
     }
 
@@ -1400,6 +1579,126 @@ struct PnlCalendarView: View {
 }
 
 // MARK: - 신호 탭
+
+// MARK: - 다니엘 챗봇 탭
+
+struct ChatMessage: Identifiable {
+    let id = UUID()
+    let text: String
+    let mine: Bool
+}
+
+struct DanielChatTab: View {
+    var signalText: String
+    var lastEval: Date?
+    var account: AccountState = AccountState()
+    @State private var input: String = ""
+    @State private var messages: [ChatMessage] = []
+
+    var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 10) {
+                            DeskHeader(signalText: signalText, lastEval: lastEval, account: account)
+                            bubble("안녕, 다니엘이야. \(statusLine) 궁금한 거 물어봐.", mine: false)
+                            ForEach(account.decisions.prefix(8), id: \.self) { item in
+                                bubble("판단: \(item)", mine: false)
+                            }
+                            ForEach(account.fills.prefix(5), id: \.self) { item in
+                                bubble("체결: \(item)", mine: false)
+                            }
+                            ForEach(messages) { msg in
+                                bubble(msg.text, mine: msg.mine).id(msg.id)
+                            }
+                        }
+                        .padding(14)
+                    }
+                    .onChange(of: messages.count) { _ in
+                        if let last = messages.last { withAnimation { proxy.scrollTo(last.id, anchor: .bottom) } }
+                    }
+                }
+                HStack(spacing: 8) {
+                    TextField("다니엘에게 물어봐", text: $input)
+                        .textFieldStyle(.plain)
+                        .foregroundColor(.white)
+                        .padding(10)
+                        .background(Color.white.opacity(0.08))
+                        .cornerRadius(10)
+                        .onSubmit(send)
+                    Button(action: send) {
+                        Image(systemName: "paperplane.fill")
+                            .foregroundColor(.black)
+                            .padding(10)
+                            .background(teal)
+                            .cornerRadius(10)
+                    }
+                }
+                .padding(10)
+                .background(Color(white: 0.08))
+            }
+            .background(Color.black)
+            .navigationTitle("다니엘")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    private var statusLine: String {
+        if account.hasPosition {
+            return "지금 \(account.positionText) \(Int(account.posLeverage))배 보유 중이고 미실현 \(fmtSignedMoney(account.unrealizedPnl))야."
+        }
+        return "지금은 관망 중이고 자산은 \(fmtMoney(account.equity))야."
+    }
+
+    private func bubble(_ text: String, mine: Bool) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            if !mine {
+                AnimatedAvatar(size: 30)
+            }
+            if mine { Spacer() }
+            Text(text)
+                .font(.subheadline)
+                .foregroundColor(mine ? .black : .white)
+                .padding(10)
+                .background(mine ? teal : Color.white.opacity(0.09))
+                .cornerRadius(14)
+            if !mine { Spacer() }
+        }
+    }
+
+    private func send() {
+        let q = input.trimmingCharacters(in: .whitespaces)
+        guard !q.isEmpty else { return }
+        input = ""
+        messages.append(ChatMessage(text: q, mine: true))
+        messages.append(ChatMessage(text: answer(q), mine: false))
+    }
+
+    private func answer(_ q: String) -> String {
+        let s = q.lowercased()
+        if s.contains("왜") || s.contains("이유") || s.contains("들어") {
+            if let latest = account.decisions.first { return "최근 판단 기록이야: \(latest)" }
+            return "아직 판단 기록이 없어. 신호가 통과하면 이유를 여기 남길게."
+        }
+        if s.contains("잔고") || s.contains("자산") || s.contains("돈") || s.contains("얼마") {
+            return "자산 \(fmtMoney(account.equity)), 가용 \(fmtMoney(account.available)), 실현 PnL \(fmtSignedMoney(account.realizedPnl)), 수수료 \(fmtMoney(account.fees))야."
+        }
+        if s.contains("포지션") || s.contains("뭐 들고") || s.contains("보유") {
+            return statusLine
+        }
+        if s.contains("방향") || s.contains("시장") || s.contains("롱") || s.contains("숏") {
+            return "지금 신호는 '\(signalText)'야. 최종 진입은 점수 9점 이상에 상위 방향이 맞을 때 내가 판단해."
+        }
+        if s.contains("손절") {
+            return account.hasPosition ? "손절가는 \(AccountService.fmtNum(account.posStop))이고 포지션 ROE -5% 기준이야. +1R부터 본전/추적 손절로 끌고 가." : "손절은 포지션 ROE -5% 기준이야. 지금은 포지션이 없어."
+        }
+        if s.contains("안녕") || s.contains("하이") {
+            return "안녕! \(statusLine)"
+        }
+        return "\(statusLine) 포지션 이유, 잔고, 시장 방향 중에 물어봐줘."
+    }
+}
 
 struct SignalTab: View {
     let coins: [CoinPrice]
