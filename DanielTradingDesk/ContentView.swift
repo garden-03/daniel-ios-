@@ -2,6 +2,7 @@ import SwiftUI
 import UserNotifications
 import AVFoundation
 import UIKit
+import WidgetKit
 
 // MARK: - 움직이는 다니엘 아바타
 
@@ -13,7 +14,7 @@ struct AnimatedAvatar: View {
             if Bundle.main.url(forResource: "daniel", withExtension: "mp4") != nil {
                 LoopingVideoView()
             } else {
-                Image("Avatar").resizable().scaledToFill()
+                Image("Avatar").resizable().scaledToFit()
             }
         }
         .frame(width: size, height: size)
@@ -51,7 +52,7 @@ private struct LoopingVideoView: UIViewRepresentable {
         player.actionAtItemEnd = .none
         let looper = AVPlayerLooper(player: player, templateItem: item)
         let layer = AVPlayerLayer(player: player)
-        layer.videoGravity = .resizeAspectFill
+        layer.videoGravity = .resizeAspect
         layer.backgroundColor = UIColor.black.cgColor
         view.playerLayer = layer
         view.layer.addSublayer(layer)
@@ -168,8 +169,25 @@ private struct OKXRatioResponse: Decodable { let code: String; let data: [[Strin
 // MARK: - 서비스
 
 enum DeskService {
+    static func safeSymbol(_ symbol: String) -> String {
+        MarketService.majors.contains(symbol) ? symbol : "BTC"
+    }
+    private static var ctValCache: [String: Double] = [:]
+    // OKX 계약승수(ctVal): 체결 sz는 계약 수량이라 금액 = 가격 × sz × ctVal
+    static func ctVal(symbol: String) async -> Double {
+        let sym = safeSymbol(symbol)
+        if let cached = ctValCache[sym] { return cached }
+        guard let url = URL(string: "https://www.okx.com/api/v5/public/instruments?instType=SWAP&instId=\(sym)-USDT-SWAP"),
+              let (data, _) = try? await URLSession.shared.data(from: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = obj["data"] as? [[String: Any]], let first = rows.first,
+              let v = Double(first["ctVal"] as? String ?? ""), v > 0 else { return 1 }
+        ctValCache[sym] = v
+        return v
+    }
     static func fetchCandles(symbol: String, bar: String) async throws -> [Candle] {
-        let url = URL(string: "https://www.okx.com/api/v5/market/candles?instId=\(symbol)-USDT-SWAP&bar=\(bar)&limit=300")!
+        let symbol = safeSymbol(symbol)
+        guard let url = URL(string: "https://www.okx.com/api/v5/market/candles?instId=\(symbol)-USDT-SWAP&bar=\(bar)&limit=300") else { return [] }
         let (data, _) = try await URLSession.shared.data(from: url)
         let response = try JSONDecoder().decode(OKXCandleResponse.self, from: data)
         let rows = Array(response.data.reversed())
@@ -183,23 +201,25 @@ enum DeskService {
     }
 
     static func fetchFlow(symbol: String) async throws -> TradeFlow {
-        let url = URL(string: "https://www.okx.com/api/v5/market/trades?instId=\(symbol)-USDT-SWAP&limit=500")!
+        let symbol = safeSymbol(symbol)
+        let ct = await ctVal(symbol: symbol)
+        guard let url = URL(string: "https://www.okx.com/api/v5/market/trades?instId=\(symbol)-USDT-SWAP&limit=500") else { return TradeFlow() }
         let (data, _) = try await URLSession.shared.data(from: url)
         let response = try JSONDecoder().decode(OKXTradeResponse.self, from: data)
         var flow = TradeFlow()
         var whalePV = 0.0, whaleV = 0.0, allPV = 0.0, allV = 0.0, retailPV = 0.0, retailV = 0.0
         for trade in response.data {
             guard let price = Double(trade.px), let size = Double(trade.sz) else { continue }
-            let amount = price * size
+            let amount = price * size * ct
             if trade.side == "buy" { flow.buyAmount += amount } else { flow.sellAmount += amount }
-            allPV += amount; allV += size
+            allPV += amount; allV += size * ct
             if amount >= 5000 {
                 flow.largeCount += 1
                 flow.bubbles.append(WhaleBubble(price: price, amount: amount, buy: trade.side == "buy"))
-                whalePV += amount; whaleV += size
+                whalePV += amount; whaleV += size * ct
                 if trade.side == "buy" { flow.largeBuy += amount } else { flow.largeSell += amount }
             } else {
-                retailPV += amount; retailV += size
+                retailPV += amount; retailV += size * ct
             }
         }
         flow.whaleVwap = whaleV > 0 ? whalePV / whaleV : 0
@@ -242,6 +262,8 @@ enum DeskService {
 
     // 실제 청산 금액 (최근 체결된 청산 주문 합산)
     static func fetchLiquidations(symbol: String) async -> (longLiq: Double, shortLiq: Double)? {
+        let symbol = safeSymbol(symbol)
+        let ct = await ctVal(symbol: symbol)
         guard let url = URL(string: "https://www.okx.com/api/v5/public/liquidation-orders?instType=SWAP&instId=\(symbol)-USDT-SWAP&state=filled&limit=100"),
               let (data, _) = try? await URLSession.shared.data(from: url),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -254,7 +276,7 @@ enum DeskService {
                 let px = Double(d["bkPx"] as? String ?? "") ?? Double(d["px"] as? String ?? "") ?? 0
                 let side = (d["side"] as? String ?? "").lowercased()
                 let posSide = (d["posSide"] as? String ?? "").lowercased()
-                if posSide == "long" || side == "sell" { longLiq += sz * px } else { shortLiq += sz * px }
+                if posSide == "long" || side == "sell" { longLiq += sz * px * ct } else { shortLiq += sz * px * ct }
             }
         }
         return (longLiq, shortLiq)
@@ -273,7 +295,7 @@ enum DeskService {
             guard parts.count == 3, parts[1] == "USDT", parts[2] == "SWAP" else { continue }
             let sym = String(parts[0])
             guard MarketService.majors.contains(sym) else { continue }
-            out[sym] = Double(row["volCcy24h"] as? String ?? "") ?? 0
+            out[sym] = Double(row["volUsd24h"] as? String ?? "") ?? ((Double(row["volCcy24h"] as? String ?? "") ?? 0) * (Double(row["last"] as? String ?? "") ?? 0))
         }
         return out
     }
@@ -398,13 +420,12 @@ enum DeskService {
         let rsiLast = rsi(candles: candles).last ?? 50
         result.checklist = [
             ("점수 9점 이상", max(result.scoreLong, result.scoreShort) >= 9),
-            ("상위 방향 일치", trend != 0),
+            ("구조 추세 있음 (상위 방향은 서버 판단)", trend != 0),
             ("EMA50 방향", (last.close > emaLast) == (trend > 0)),
             ("거래량 확인", last.volume > avgVol),
             ("RSI 과열 아님", rsiLast > 25 && rsiLast < 75),
             ("SMC 구간 근처", !nearZones.isEmpty),
-            ("뉴스 차단 없음", true),
-            ("청산 안전", true)
+            ("뉴스는 차단 아님 (서버 판단 반영)", true)
         ]
         return result
     }
@@ -424,16 +445,20 @@ final class RSSParser: NSObject, XMLParserDelegate {
     init(source: String, category: String = "글로벌") { self.source = source; self.category = category }
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
         element = elementName
-        if elementName == "item" { inItem = true; currentTitle = ""; currentLink = ""; currentDate = "" }
+        if elementName == "item" || elementName == "entry" { inItem = true; currentTitle = ""; currentLink = ""; currentDate = "" }
+        if inItem && elementName == "link", let href = attributeDict["href"], currentLink.isEmpty { currentLink = href }
     }
     func parser(_ parser: XMLParser, foundCharacters string: String) {
         guard inItem else { return }
         if element == "title" { currentTitle += string }
         if element == "link" { currentLink += string }
-        if element == "pubDate" { currentDate += string }
+        if element == "pubDate" || element == "updated" || element == "published" { currentDate += string }
+    }
+    func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+        if let string = String(data: CDATABlock, encoding: .utf8) { self.parser(parser, foundCharacters: string) }
     }
     func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
-        if elementName == "item" {
+        if elementName == "item" || elementName == "entry" {
             inItem = false
             let title = currentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             if !title.isEmpty {
@@ -468,17 +493,26 @@ enum NewsService {
             ("Bloomberg", "https://feeds.bloomberg.com/markets/news.rss", "매크로"),
             ("Federal Reserve", "https://www.federalreserve.gov/feeds/press_all.xml", "매크로")
         ]
-        for (source, urlString, category) in feeds {
-            guard let url = URL(string: urlString),
-                  let (data, _) = try? await URLSession.shared.data(from: url) else { continue }
-            let delegate = RSSParser(source: source, category: category)
-            let parser = XMLParser(data: data)
-            parser.delegate = delegate
-            if parser.parse() {
-                all.append(contentsOf: delegate.items.prefix(20))
-            } else if source == "코인니스" {
-                all.append(contentsOf: parseCoinnessHTML(data))
+        await withTaskGroup(of: [NewsItem].self) { group in
+            for (source, urlString, category) in feeds {
+                group.addTask {
+                    guard let url = URL(string: urlString) else { return [] }
+                    var req = URLRequest(url: url)
+                    req.timeoutInterval = 10
+                    req.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                    guard let (data, _) = try? await URLSession.shared.data(for: req) else { return [] }
+                    let delegate = RSSParser(source: source, category: category)
+                    let parser = XMLParser(data: data)
+                    parser.delegate = delegate
+                    if parser.parse() && !delegate.items.isEmpty {
+                        return Array(delegate.items.prefix(20))
+                    } else if source == "코인니스" {
+                        return parseCoinnessHTML(data)
+                    }
+                    return []
+                }
             }
+            for await items in group { all.append(contentsOf: items) }
         }
         return all
     }
@@ -512,9 +546,11 @@ enum NotifyService {
     static func requestPermission() {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
-    static func send(title: String, body: String, id: String) {
+    static func send(title: String, body: String, id: String, categoryKey: String? = nil) {
         if UserDefaults.standard.object(forKey: "alertsEnabled") != nil,
            !UserDefaults.standard.bool(forKey: "alertsEnabled") { return }
+        if let categoryKey, UserDefaults.standard.object(forKey: categoryKey) != nil,
+           !UserDefaults.standard.bool(forKey: categoryKey) { return }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
@@ -592,24 +628,58 @@ struct AccountState {
     var posNotional: Double = 0
     var posRoe: Double = 0
     var posOpenedAt: String = ""
+    var initialEquity: Double = 100
+    var peakEquity: Double = 100
+    var cumulativeReturnPct: Double = 0
+    var dailyPnlValue: Double = 0
+    var closedCount: Int = 0
+    var winRatePct: Double? = nil
+    var currentDrawdownPct: Double = 0
+    var maxDrawdownPct: Double = 0
+    var fundingPnl: Double = 0
+    var nextEntryMargin: Double = 100
+    var serverNow: Double = 0
+    var posBreakeven: Double = 0
+    var posActivation: Double = 0
+    var posHoldingSeconds: Double = 0
+    var posNetRoe: Double = 0
+    var posLiqDistancePct: Double = 0
     var hasPosition: Bool { positionSymbol != nil }
+    var syncAgeSeconds: Double { serverNow > 0 ? max(0, Date().timeIntervalSince1970 - serverNow) : 0 }
+    var isStale: Bool { synced && serverNow > 0 && syncAgeSeconds > 180 }
 }
 
 enum AccountService {
+    // 승인 없이 엔진이 매분 덮어쓰는 상태 저장소 (1차/2차 이중화) + 옛 경로 폴백.
+    // 전부 읽어서 serverNow가 가장 최신인 것을 쓴다. 캐시로 옛 숫자를 붙잡지 않는다.
+    static let stateURLs: [String] = [
+        "https://jsonblob.com/api/jsonBlob/JSONBLOB_ID_PLACEHOLDER",
+        "https://superjsonblob.com/api/jsonBlob/SUPERJSONBLOB_ID_PLACEHOLDER",
+        "https://raw.githubusercontent.com/garden-03/daniel-ios-/main/state.json",
+    ]
+
     static func fetch() async -> AccountState? {
-        if let live = await fetchNtfy() { return live }
-        guard let url = URL(string: "https://raw.githubusercontent.com/garden-03/daniel-ios-/main/state.json") else { return nil }
-        var req = URLRequest(url: url)
-        req.cachePolicy = .reloadIgnoringLocalCacheData
-        guard let (data, _) = try? await URLSession.shared.data(for: req),
-              let obj = try? JSONSerialization.jsonObject(with: data) else { return nil }
-        return parse(obj)
+        var candidates: [AccountState] = []
+        if let live = await fetchNtfy() { candidates.append(live) }
+        for urlString in stateURLs where !urlString.contains("PLACEHOLDER") {
+            guard let url = URL(string: urlString) else { continue }
+            var req = URLRequest(url: url)
+            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            req.timeoutInterval = 8
+            req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            guard let (data, response) = try? await URLSession.shared.data(for: req),
+                  (response as? HTTPURLResponse)?.statusCode == 200,
+                  let obj = try? JSONSerialization.jsonObject(with: data),
+                  let st = parse(obj) else { continue }
+            candidates.append(st)
+        }
+        return candidates.max(by: { $0.serverNow < $1.serverNow })
     }
 
     static func fetchNtfy() async -> AccountState? {
         guard let url = URL(string: "https://ntfy.sh/daniel-desk-7f3k9x2m/json?poll=1&since=10m") else { return nil }
         var req = URLRequest(url: url)
-        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
         req.timeoutInterval = 8
         guard let (data, _) = try? await URLSession.shared.data(for: req),
               let text = String(data: data, encoding: .utf8) else { return nil }
@@ -635,6 +705,17 @@ enum AccountService {
         st.unrealizedPnl = num(root, ["unrealizedPnl", "unrealisedPnl", "upnl"]) ?? 0
         st.realizedPnl = num(root, ["realizedPnl", "realisedPnl", "pnl"]) ?? 0
         st.fees = num(root, ["feesPaid", "fees", "totalFees", "fee"]) ?? 0
+        st.initialEquity = num(root, ["initialEquity"]) ?? 100
+        st.peakEquity = num(root, ["peakEquity"]) ?? max(st.equity, st.initialEquity)
+        st.cumulativeReturnPct = num(root, ["cumulativeReturnPct"]) ?? (st.initialEquity > 0 ? (st.equity / st.initialEquity - 1) * 100 : 0)
+        if let d = root["dailyPnl"] as? NSNumber { st.dailyPnlValue = d.doubleValue }
+        st.closedCount = Int(num(root, ["closedCount"]) ?? 0)
+        st.winRatePct = num(root, ["winRatePct"])
+        st.currentDrawdownPct = num(root, ["currentDrawdownPct"]) ?? (st.peakEquity > 0 ? max(0, (1 - st.equity / st.peakEquity) * 100) : 0)
+        st.maxDrawdownPct = num(root, ["maxDrawdownPct"]) ?? st.currentDrawdownPct
+        st.fundingPnl = num(root, ["fundingPnl"]) ?? 0
+        st.nextEntryMargin = num(root, ["nextEntryMarginUsd"]) ?? st.equity
+        st.serverNow = num(root, ["serverNow"]) ?? 0
         let pos = firstDict(root, ["position", "openPosition", "currentPosition"])
             ?? (array(root, ["positions", "openPositions"]).first.map(dict))
         if let pos {
@@ -667,6 +748,19 @@ enum AccountService {
                 st.posNotional = num(pos, ["notional", "notionalAmount", "positionValue"]) ?? (st.posQty * st.posAvg)
                 st.posRoe = num(pos, ["roePct", "netRoePct", "roe"]) ?? (st.posMargin > 0 ? st.unrealizedPnl / st.posMargin * 100 : 0)
                 st.posOpenedAt = str(pos, ["openedAt", "entryTime", "createdAt", "holdingTime"]) ?? ""
+                if st.posOpenedAt.isEmpty, let opened = num(pos, ["openedAt", "entryTs", "createdAt"]) {
+                    let df = DateFormatter(); df.dateFormat = "HH:mm:ss"; df.timeZone = TimeZone(identifier: "Asia/Seoul")
+                    st.posOpenedAt = df.string(from: Date(timeIntervalSince1970: opened > 1e12 ? opened / 1000 : opened))
+                }
+                st.posBreakeven = num(pos, ["breakevenPrice"]) ?? 0
+                st.posHoldingSeconds = num(pos, ["holdingSeconds"]) ?? 0
+                st.posNetRoe = num(pos, ["netRoePct", "roePct"]) ?? st.posRoe
+                st.posLiqDistancePct = num(pos, ["liquidationDistanceFromMarkPct", "liquidationBufferPct"]) ?? 0
+                if let plan = pos["exitPlan"] as? [[String: Any]] {
+                    for item in plan where (item["key"] as? String) == "activation" {
+                        st.posActivation = num(item, ["price"]) ?? 0
+                    }
+                }
             }
         }
         let fillRows = array(root, ["fills", "fillHistory", "trades", "history"])
@@ -799,6 +893,12 @@ enum AccountService {
     }
 }
 
+func stableHash(_ text: String) -> String {
+    var h: UInt64 = 5381
+    for b in text.utf8 { h = h &* 33 &+ UInt64(b) }
+    return String(h, radix: 16)
+}
+
 // MARK: - 루트
 
 struct ContentView: View {
@@ -826,17 +926,23 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            Group {
-                switch tab {
-                case 0: ChartTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account)
-                case 1: PositionTab(signalText: signalText, lastEval: lastEval, account: account)
-                case 2: CalendarTab(signalText: signalText, lastEval: lastEval, account: account)
-                case 3: SignalTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account, onSelect: { tab = 0 })
-                case 4: AnalysisTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account, onSelect: { tab = 0 })
-                case 5: NewsTab(signalText: signalText, lastEval: lastEval, account: account)
-                case 6: DanielChatTab(signalText: signalText, lastEval: lastEval, account: account)
-                default: SettingsTab(signalText: signalText, lastEval: lastEval, account: account)
-                }
+            ZStack {
+                ChartTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account)
+                    .opacity(tab == 0 ? 1 : 0).allowsHitTesting(tab == 0)
+                PositionTab(signalText: signalText, lastEval: lastEval, account: account)
+                    .opacity(tab == 1 ? 1 : 0).allowsHitTesting(tab == 1)
+                CalendarTab(signalText: signalText, lastEval: lastEval, account: account)
+                    .opacity(tab == 2 ? 1 : 0).allowsHitTesting(tab == 2)
+                SignalTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account, onSelect: { tab = 0 })
+                    .opacity(tab == 3 ? 1 : 0).allowsHitTesting(tab == 3)
+                AnalysisTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account, onSelect: { tab = 0 })
+                    .opacity(tab == 4 ? 1 : 0).allowsHitTesting(tab == 4)
+                NewsTab(signalText: signalText, lastEval: lastEval, account: account)
+                    .opacity(tab == 5 ? 1 : 0).allowsHitTesting(tab == 5)
+                DanielChatTab(signalText: signalText, lastEval: lastEval, account: account)
+                    .opacity(tab == 6 ? 1 : 0).allowsHitTesting(tab == 6)
+                SettingsTab(signalText: signalText, lastEval: lastEval, account: account)
+                    .opacity(tab == 7 ? 1 : 0).allowsHitTesting(tab == 7)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             HStack(spacing: 0) {
@@ -860,9 +966,10 @@ struct ContentView: View {
             while !Task.isCancelled {
                 if let fetchedAccount = await AccountService.fetch() {
                     if let latest = fetchedAccount.decisions.first, latest != account.decisions.first, account.synced {
-                        NotifyService.send(title: "다니엘 판단", body: latest, id: "decision-\(latest.hashValue)")
+                        NotifyService.send(title: "다니엘 판단", body: latest, id: "decision-\(stableHash(latest))", categoryKey: "signalAlerts")
                     }
                     account = fetchedAccount
+                    WidgetCenter.shared.reloadAllTimelines()
                     if !userPickedSymbol, let posSym = fetchedAccount.positionSymbol, posSym != symbol {
                         autoSettingSymbol = true
                         symbol = posSym
@@ -878,7 +985,7 @@ struct ContentView: View {
                                 let key = "move-\(coin.symbol)-\(Int(Date().timeIntervalSince1970 / 600))"
                                 if !alertedKeys.contains(key) {
                                     alertedKeys.insert(key)
-                                    NotifyService.send(title: "Daniel 가격 급변", body: "\(coin.symbol) \(String(format: "%+.2f", move))% · \(fmtPrice(coin.price))", id: key)
+                                    NotifyService.send(title: "Daniel 가격 급변", body: "\(coin.symbol) \(String(format: "%+.2f", move))% · \(fmtPrice(coin.price))", id: key, categoryKey: "priceAlerts")
                                 }
                             }
                         }
@@ -912,14 +1019,14 @@ struct DeskHeader: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text("Daniel").font(.headline.bold()).foregroundColor(.white)
-                        Text(signalText)
+                        Text(account.hasPosition ? "포지션 보유 중 · 차트 보는 중" : signalText)
                             .font(.caption2).foregroundColor(teal)
                             .padding(.horizontal, 6).padding(.vertical, 2)
                             .background(teal.opacity(0.15)).cornerRadius(6)
                             .lineLimit(1)
                     }
                     TimelineView(.periodic(from: .now, by: 1)) { _ in
-                        Text("● 실행 중 · \(account.hasPosition ? "포지션 보유 중 · \(account.positionText)" : "관망")\(lastEvalText)\(nextEvalText) · 앱을 닫아도 매분 평가")
+                        Text("● 실행 중 · \(account.hasPosition ? "보유 중" : "관망")\(lastEvalText)\(nextEvalText)")
                             .font(.caption2).foregroundColor(.gray)
                     }
                 }
@@ -930,13 +1037,18 @@ struct DeskHeader: View {
                     .overlay(Capsule().stroke(Color.gray.opacity(0.5)))
             }
             HStack(spacing: 0) {
-                accountCell(title: "자산 (USDT)", value: fmtMoney(account.equity), sub: account.synced ? "실시간 연동" : "연동 대기")
-                Divider().frame(height: 44).background(Color.gray.opacity(0.4))
-                accountCell(title: "가용 잔고", value: fmtMoney(account.available), sub: "사용 가능")
-                Divider().frame(height: 44).background(Color.gray.opacity(0.4))
-                accountCell(title: "사용 증거금", value: fmtMoney(account.usedMargin), sub: account.hasPosition ? account.positionText : "포지션 없음")
-                Divider().frame(height: 44).background(Color.gray.opacity(0.4))
-                accountCell(title: "미실현 PnL", value: fmtSignedMoney(account.unrealizedPnl), sub: account.hasPosition ? String(format: "ROE %+.2f%%", account.posRoe) : "관망 중")
+                accountCell(title: "자산 (USDT)", value: fmtMoney(account.equity),
+                            sub: "오늘 \(fmtSignedMoney(account.dailyPnlValue))",
+                            valueColor: .white, subColor: account.dailyPnlValue >= 0 ? .green : .red)
+                Divider().frame(height: 52).background(Color.gray.opacity(0.4))
+                accountCell(title: "가용 잔고", value: fmtMoney(account.available),
+                            sub: "사용 증거금 \(fmtMoney(account.usedMargin))",
+                            valueColor: .white, subColor: .gray)
+                Divider().frame(height: 52).background(Color.gray.opacity(0.4))
+                accountCell(title: account.hasPosition ? "미실현 PnL · \(account.positionText) \(Int(account.posLeverage))배" : "미실현 PnL",
+                            value: fmtSignedMoney(account.unrealizedPnl),
+                            sub: account.hasPosition ? String(format: "ROE %+.2f%% (수수료 포함)", account.posNetRoe) : (account.isStale ? "연동 지연 중" : "관망 중"),
+                            valueColor: account.unrealizedPnl >= 0 ? teal : .red, subColor: .gray)
             }
             .padding(.vertical, 8)
             .background(Color.white.opacity(0.05))
@@ -955,11 +1067,11 @@ struct DeskHeader: View {
         return " · 다음 평가 \(remain)초"
     }
 
-    private func accountCell(title: String, value: String, sub: String) -> some View {
+    private func accountCell(title: String, value: String, sub: String, valueColor: Color = .white, subColor: Color = .gray) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.system(size: 10)).foregroundColor(.gray)
-            Text(value).font(.subheadline.bold()).foregroundColor(.white).monospacedDigit()
-            Text(sub).font(.caption2).foregroundColor(.gray)
+            Text(title).font(.system(size: 10)).foregroundColor(.gray).lineLimit(1).minimumScaleFactor(0.7)
+            Text(value).font(.subheadline.bold()).foregroundColor(valueColor).monospacedDigit().lineLimit(1)
+            Text(sub).font(.caption2).foregroundColor(subColor).lineLimit(1).minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 7)
@@ -1568,8 +1680,7 @@ struct PositionTab: View {
                 VStack(alignment: .leading, spacing: 14) {
                     DeskHeader(signalText: signalText, lastEval: lastEval, account: account)
                     positionCard
-
-                    PnlCalendarView(dailyPnl: account.dailyPnl, fillRows: account.fillRows, equity: account.equity)
+                    accountGridCard
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("다니엘 판단 기록").font(.headline).foregroundColor(.white)
@@ -1635,6 +1746,54 @@ struct PositionTab: View {
 
     private var pnlColor: Color { account.unrealizedPnl >= 0 ? .green : .red }
 
+    private var holdingText: String {
+        let sec = Int(account.posHoldingSeconds)
+        if sec <= 0 { return "-" }
+        if sec < 3600 { return "\(sec / 60)분" }
+        return "\(sec / 3600)시간 \((sec % 3600) / 60)분"
+    }
+
+    // 웹 포지션 탭과 같은 계좌 그리드
+    private var accountGridCard: some View {
+        LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 14) {
+            webCell("자산 (Equity)", fmtMoney(account.equity), "초기 \(fmtMoney(account.initialEquity))",
+                    account.equity >= account.initialEquity ? .green : .red)
+            webCell("가용 잔고", fmtMoney(account.available), "자산-사용·예약 (최소 $0)", .white)
+            webCell("사용 증거금", fmtMoney(account.usedMargin),
+                    account.hasPosition ? "\(account.positionSymbol ?? "") \(Int(account.posLeverage))배 격리" : "포지션 없음", .white)
+            webCell("미실현 PnL (가격 기준)", fmtSignedMoney(account.unrealizedPnl),
+                    String(format: "순ROE %+.2f%% (수수료 포함)", account.posNetRoe), pnlColor)
+            webCell("실현 PnL", fmtSignedMoney(account.realizedPnl), "종료 포지션 \(account.closedCount)건",
+                    account.realizedPnl >= 0 ? .green : .red)
+            webCell("누적 수수료", fmtMoney(account.fees), "편도 0.055% 가정", .white)
+            webCell("다음 진입 증거금", fmtMoney(account.nextEntryMargin),
+                    "가용 자산 전부(100%) · × 레버리지 명목금액 · 손절 ROE -5%", .yellow)
+            webCell("일일 PnL", fmtSignedMoney(account.dailyPnlValue), "오늘 자정 자산 대비",
+                    account.dailyPnlValue >= 0 ? .green : .red)
+            webCell("누적 수익률", String(format: "%+.2f%%", account.cumulativeReturnPct),
+                    "최고 자산 \(fmtMoney(account.peakEquity))",
+                    account.cumulativeReturnPct >= 0 ? .green : .red)
+            webCell("펀딩비 누적 (추정)", fmtSignedMoney(account.fundingPnl), "양수면 받은 펀딩비",
+                    account.fundingPnl >= 0 ? .green : .red)
+            webCell("최대 낙폭", String(format: "%.2f%%", account.maxDrawdownPct),
+                    String(format: "현재 낙폭 %.2f%% · 고점 대비", account.currentDrawdownPct), .red)
+            webCell("승률", account.winRatePct.map { String(format: "%.1f%%", $0) } ?? "-",
+                    "종료 \(account.closedCount)건 기준", .white)
+        }
+        .padding(14)
+        .background(Color.white.opacity(0.05))
+        .cornerRadius(14)
+    }
+
+    private func webCell(_ title: String, _ value: String, _ sub: String, _ color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.caption).foregroundColor(.gray).lineLimit(1).minimumScaleFactor(0.8)
+            Text(value).font(.title3.bold()).foregroundColor(color).monospacedDigit().lineLimit(1).minimumScaleFactor(0.7)
+            Text(sub).font(.caption2).foregroundColor(.gray).lineLimit(2)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
     private var positionCard: some View {
         VStack(alignment: .leading, spacing: 12) {
             if account.hasPosition {
@@ -1651,7 +1810,7 @@ struct PositionTab: View {
                         .padding(.horizontal, 7).padding(.vertical, 3)
                         .background(teal.opacity(0.15)).cornerRadius(5)
                     Spacer()
-                    Text("실시간").font(.caption).foregroundColor(teal)
+                    Text(account.isStale ? "연동 지연" : "실시간").font(.caption).foregroundColor(account.isStale ? .orange : teal)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text("미실현 PnL").font(.caption).foregroundColor(.gray)
@@ -1670,21 +1829,18 @@ struct PositionTab: View {
                     gridCell("증거금", fmtMoney(account.posMargin))
                     gridCell("손절가", account.posStop > 0 ? AccountService.fmtNum(account.posStop) : "-")
                     gridCell("명목금액", fmtMoney(account.posNotional))
-                    gridCell("보유시간", account.posOpenedAt.isEmpty ? "-" : account.posOpenedAt)
+                    gridCell("보유시간", holdingText)
+                    gridCell("본전가", account.posBreakeven > 0 ? AccountService.fmtNum(account.posBreakeven) : "-")
+                    gridCell("+1R 추적 시작", account.posActivation > 0 ? AccountService.fmtNum(account.posActivation) : "-")
+                    gridCell("청산 거리", account.posLiqDistancePct > 0 ? String(format: "%.2f%%", account.posLiqDistancePct) : "-")
+                    gridCell("진입 시각", account.posOpenedAt.isEmpty ? "-" : account.posOpenedAt)
                 }
             } else {
                 HStack {
                     Text("열린 포지션 없음 · 관망 중").foregroundColor(.gray)
                     Spacer()
-                    Text(account.synced ? "실시간" : "다음 신호 대기").font(.caption).foregroundColor(teal)
+                    Text(account.isStale ? "연동 지연 · 마지막 숫자" : (account.synced ? "실시간" : "다음 신호 대기")).font(.caption).foregroundColor(account.isStale ? .orange : teal)
                 }
-            }
-            Divider().background(Color.gray.opacity(0.4))
-            LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 10) {
-                gridCell("자산", fmtMoney(account.equity))
-                gridCell("가용 잔고", fmtMoney(account.available))
-                gridCell("실현 PnL", fmtSignedMoney(account.realizedPnl))
-                gridCell("누적 수수료", fmtMoney(account.fees))
             }
             Text("풀 시드 · 다니엘 최종 승인 · 손절 ROE -5% · 익절 상한 없음 · 복리")
                 .font(.caption2).foregroundColor(.gray)
@@ -2442,7 +2598,7 @@ struct SettingsTab: View {
                         Text("데이터 출처").font(.headline).foregroundColor(.white)
                         ruleRow("시세·차트·고래·청산", "OKX 공개 API (바이비트 지역 차단으로 대체)")
                         ruleRow("뉴스", "코인니스 · Cointelegraph · Decrypt · The Block · CNBC · Bloomberg · 연준")
-                        ruleRow("계좌·포지션", account.synced ? "실시간 연동 중" : "연동 데이터 없음")
+                        ruleRow("계좌·포지션", account.isStale ? "연동 지연 · 마지막 숫자 표시 중" : (account.synced ? "실시간 연동 중" : "연동 데이터 없음"))
                         ruleRow("주문", "실주문 없음 · 가상 머니 테스트 전용")
                     }
                     .padding(14)

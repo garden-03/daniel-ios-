@@ -22,7 +22,11 @@ struct DeskEntry: TimelineEntry {
 
 enum WidgetService {
     static let ntfyURL = URL(string: "https://ntfy.sh/daniel-desk-7f3k9x2m/json?poll=1&since=10m")!
-    static let stateURL = URL(string: "https://raw.githubusercontent.com/garden-03/daniel-ios-/main/state.json")!
+    static let stateURLs: [String] = [
+        "https://jsonblob.com/api/jsonBlob/JSONBLOB_ID_PLACEHOLDER",
+        "https://superjsonblob.com/api/jsonBlob/SUPERJSONBLOB_ID_PLACEHOLDER",
+        "https://raw.githubusercontent.com/garden-03/daniel-ios-/main/state.json",
+    ]
 
     // ntfy 최신 메시지(JSON 문자열 또는 객체)에서 계좌 상태 추출, 실패하면 state.json 폴백
     private static func fetchState() async -> [String: Any]? {
@@ -46,14 +50,22 @@ enum WidgetService {
             }
             if let latest { return latest }
         }
-        var fallback = URLRequest(url: stateURL)
-        fallback.cachePolicy = .reloadIgnoringLocalCacheData
-        fallback.timeoutInterval = 8
-        if let (data, _) = try? await URLSession.shared.data(for: fallback),
-           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            return root
+        var best: [String: Any]?
+        var bestNow: Double = -1
+        for urlString in stateURLs where !urlString.contains("PLACEHOLDER") {
+            guard let url = URL(string: urlString) else { continue }
+            var fallback = URLRequest(url: url)
+            fallback.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            fallback.timeoutInterval = 8
+            fallback.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            if let (data, response) = try? await URLSession.shared.data(for: fallback),
+               (response as? HTTPURLResponse)?.statusCode == 200,
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let now = num(root["serverNow"]) ?? 0
+                if now > bestNow { bestNow = now; best = root }
+            }
         }
-        return nil
+        return best
     }
 
     static func fetch() async -> DeskEntry {
@@ -111,10 +123,10 @@ enum WidgetService {
 struct Provider: TimelineProvider {
     func placeholder(in context: Context) -> DeskEntry {
         var e = DeskEntry(date: Date())
-        e.asset = "SUI"; e.direction = "short"; e.leverage = 15
-        e.price = 0.533; e.change24hPct = -2.16; e.unrealizedPnl = -0.26
-        e.roePct = -0.3; e.equity = 85.78
-        e.spark = [0.54, 0.538, 0.541, 0.536, 0.534, 0.535, 0.533]
+        e.asset = "BTC"; e.direction = ""; e.leverage = 0
+        e.price = 0; e.change24hPct = 0; e.unrealizedPnl = 0
+        e.roePct = 0; e.equity = 100
+        e.spark = []
         return e
     }
 
@@ -125,7 +137,7 @@ struct Provider: TimelineProvider {
     func getTimeline(in context: Context, completion: @escaping (Timeline<DeskEntry>) -> Void) {
         Task {
             let entry = await WidgetService.fetch()
-            let next = Calendar.current.date(byAdding: .minute, value: 5, to: Date()) ?? Date().addingTimeInterval(300)
+            let next = Calendar.current.date(byAdding: .minute, value: 1, to: Date()) ?? Date().addingTimeInterval(60)
             completion(Timeline(entries: [entry], policy: .after(next)))
         }
     }
@@ -185,6 +197,7 @@ struct DanielWidgetView: View {
     private var teal: Color { Color(red: 0.1, green: 0.85, blue: 0.75) }
 
     private func fmtPrice(_ v: Double) -> String {
+        if v <= 0 { return "-" }
         if v >= 1000 { return String(format: "%.1f", v) }
         if v >= 1 { return String(format: "%.3f", v) }
         return String(format: "%.4f", v)
@@ -212,11 +225,16 @@ struct DanielWidgetView: View {
                     .font(.system(size: 15, weight: .heavy))
                     .foregroundColor(.white)
                 Spacer()
-                Text("자산 $\(String(format: "%.2f", entry.equity))")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(.gray)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.7)
+                VStack(alignment: .trailing, spacing: 0) {
+                    Text("자산 $\(String(format: "%.2f", entry.equity))")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.gray)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                    Text(entry.date, format: .dateTime.hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+                        .font(.system(size: 9))
+                        .foregroundColor(.gray)
+                }
             }
             HStack(spacing: 5) {
                 Text(entry.asset)
@@ -352,7 +370,7 @@ struct DanielWidget: Widget {
                 .modifier(WidgetBackground())
         }
         .configurationDisplayName("Daniel 포지션")
-        .description("실시간 포지션·현재가·PnL·자산")
+        .description("포지션·현재가·PnL·자산 (갱신 시각 표시)")
         .supportedFamilies([.systemSmall, .systemMedium])
     }
 }
