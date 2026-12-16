@@ -412,6 +412,7 @@ struct AccountState {
     var positionText: String = "포지션 없음"
     var positionRows: [(String, String)] = []
     var fills: [String] = []
+    var dailyPnl: [String: Double] = [:]
     var decisions: [String] = []
     var synced: Bool = false
 }
@@ -454,7 +455,9 @@ enum AccountService {
                 st.usedMargin = num(pos, ["margin", "usedMargin"]) ?? st.usedMargin
             }
         }
-        st.fills = array(root, ["fills", "fillHistory", "trades", "history"]).prefix(20).map { line(dict($0)) }
+        let fillRows = array(root, ["fills", "fillHistory", "trades", "history"])
+        st.fills = fillRows.prefix(20).map { line(dict($0)) }
+        st.dailyPnl = parseDailyPnl(root: root, fillRows: fillRows)
         st.decisions = array(root, ["decisions", "danielDecisions", "decisionHistory", "recent"]).prefix(20).map { line(dict($0)) }
         st.synced = true
         return st
@@ -482,6 +485,74 @@ enum AccountService {
     static func fmtNum(_ v: Double?) -> String {
         guard let v else { return "-" }
         return v >= 100 ? String(format: "%.2f", v) : String(format: "%.6g", v)
+    }
+
+    static func parseDailyPnl(root: [String: Any], fillRows: [Any]) -> [String: Double] {
+        var out: [String: Double] = [:]
+        // dailyPnl 류 필드 우선: dict 형태 {"2026-12-16": 12.3} 또는 배열 [{date, pnl}]
+        for key in ["dailyPnl", "dailyPnL", "pnlByDay", "daily", "calendar"] {
+            if let d = root[key] as? [String: Any] {
+                for (k, v) in d {
+                    if let day = dayKey(fromString: k) {
+                        if let n = v as? NSNumber { out[day, default: 0] += n.doubleValue }
+                        else if let inner = v as? [String: Any], let n = num(inner, ["pnl", "realizedPnl", "amount", "value"]) { out[day, default: 0] += n }
+                    }
+                }
+            }
+            if let arr = root[key] as? [Any] {
+                for item in arr {
+                    let d = dict(item)
+                    let day = str(d, ["date", "day", "ymd"]).flatMap(dayKey(fromString:))
+                        ?? num(d, ["ts", "timestamp", "time"]).flatMap(dayKey(fromTimestamp:))
+                    if let day, let n = num(d, ["pnl", "realizedPnl", "amount", "value", "dailyPnl"]) {
+                        out[day, default: 0] += n
+                    }
+                }
+            }
+        }
+        if !out.isEmpty { return out }
+        // 없으면 체결 기록 realizedPnl 날짜별 합산
+        for item in fillRows {
+            let d = dict(item)
+            guard let pnl = num(d, ["realizedPnl", "realisedPnl", "pnl"]), pnl != 0 else { continue }
+            let day = str(d, ["date", "day", "createdAt", "time", "timestamp", "closedAt", "exitTime", "filledAt"]).flatMap(dayKey(fromString:))
+                ?? num(d, ["ts", "timestamp", "time", "createdAt", "closedAt", "exitTs"]).flatMap(dayKey(fromTimestamp:))
+            if let day { out[day, default: 0] += pnl }
+        }
+        return out
+    }
+    static func dayKey(fromTimestamp ts: Double) -> String? {
+        var t = ts
+        if t > 1e12 { t /= 1000 } // ms
+        guard t > 1e9, t < 4e9 else { return nil }
+        return dayFormatter.string(from: Date(timeIntervalSince1970: t))
+    }
+    static func dayKey(fromString raw: String) -> String? {
+        let s = raw.trimmingCharacters(in: .whitespaces)
+        if s.count >= 10 {
+            let head = String(s.prefix(10))
+            if head.filter({ $0 == "-" }).count == 2 { return head }
+            let digits = head.filter { $0.isNumber }
+            if digits.count == 8 {
+                return "\(digits.prefix(4))-\(digits.dropFirst(4).prefix(2))-\(digits.suffix(2))"
+            }
+        }
+        if let n = Double(s) { return dayKey(fromTimestamp: n) }
+        let fmts = ["yyyy-MM-dd'T'HH:mm:ss.SSSXXXXX", "yyyy-MM-dd'T'HH:mm:ssXXXXX", "yyyy-MM-dd HH:mm:ss", "yyyy/MM/dd"]
+        for f in fmts {
+            let df = DateFormatter()
+            df.dateFormat = f
+            df.timeZone = TimeZone(identifier: "Asia/Seoul")
+            if let d = df.date(from: s) { return dayFormatter.string(from: d) }
+        }
+        return nil
+    }
+    static var dayFormatter: DateFormatter {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        df.timeZone = TimeZone(identifier: "Asia/Seoul")
+        df.locale = Locale(identifier: "en_US_POSIX")
+        return df
     }
     static func line(_ d: [String: Any]) -> String {
         let sym = str(d, ["symbol", "asset", "coin"]) ?? ""
@@ -1084,6 +1155,8 @@ struct PositionTab: View {
                     .background(Color.white.opacity(0.05))
                     .cornerRadius(14)
 
+                    PnlCalendarView(dailyPnl: account.dailyPnl)
+
                     VStack(alignment: .leading, spacing: 8) {
                         Text("다니엘 판단 기록").font(.headline).foregroundColor(.white)
                         if account.decisions.isEmpty {
@@ -1128,6 +1201,135 @@ struct PositionTab: View {
             Spacer()
             Text(value).font(.subheadline).foregroundColor(.white).monospacedDigit()
                 .multilineTextAlignment(.trailing)
+        }
+    }
+}
+
+// MARK: - PnL 달력
+
+struct PnlCalendarView: View {
+    var dailyPnl: [String: Double] = [:]
+    @State private var monthOffset: Int = 0
+
+    private var calendar: Calendar {
+        var c = Calendar(identifier: .gregorian)
+        c.timeZone = TimeZone(identifier: "Asia/Seoul") ?? .current
+        c.firstWeekday = 1
+        return c
+    }
+    private var monthDate: Date {
+        let base = calendar.date(from: calendar.dateComponents([.year, .month], from: Date())) ?? Date()
+        return calendar.date(byAdding: .month, value: monthOffset, to: base) ?? base
+    }
+    private var monthTitle: String {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy년 M월"
+        df.timeZone = calendar.timeZone
+        df.locale = Locale(identifier: "ko_KR")
+        return df.string(from: monthDate)
+    }
+    private func key(for date: Date) -> String {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy-MM-dd"
+        df.timeZone = calendar.timeZone
+        df.locale = Locale(identifier: "en_US_POSIX")
+        return df.string(from: date)
+    }
+    private var monthTotal: Double {
+        let prefix = String(key(for: monthDate).prefix(7))
+        return dailyPnl.filter { $0.key.hasPrefix(prefix) }.values.reduce(0, +)
+    }
+    private var cells: [Date?] {
+        guard let range = calendar.range(of: .day, in: .month, for: monthDate) else { return [] }
+        let firstWeekday = calendar.component(.weekday, from: monthDate) // 1=일
+        var out: [Date?] = Array(repeating: nil, count: firstWeekday - 1)
+        for day in range {
+            out.append(calendar.date(byAdding: .day, value: day - 1, to: monthDate))
+        }
+        while out.count % 7 != 0 { out.append(nil) }
+        return out
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("PnL 달력").font(.headline).foregroundColor(.white)
+                Spacer()
+                Button { monthOffset -= 1 } label: {
+                    Image(systemName: "chevron.left").foregroundColor(teal)
+                }
+                Text(monthTitle).font(.subheadline.bold()).foregroundColor(.white)
+                    .frame(minWidth: 86)
+                Button { monthOffset += 1 } label: {
+                    Image(systemName: "chevron.right").foregroundColor(teal)
+                }
+            }
+            HStack {
+                Text("월 합계").font(.caption).foregroundColor(.gray)
+                Spacer()
+                Text(fmtMoney(monthTotal))
+                    .font(.subheadline.bold())
+                    .foregroundColor(monthTotal > 0 ? .green : (monthTotal < 0 ? .red : .gray))
+                    .monospacedDigit()
+            }
+            HStack(spacing: 4) {
+                ForEach(["일", "월", "화", "수", "목", "금", "토"], id: \.self) { d in
+                    Text(d).font(.caption2)
+                        .foregroundColor(d == "일" ? .red : (d == "토" ? .blue : .gray))
+                        .frame(maxWidth: .infinity)
+                }
+            }
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 7), spacing: 4) {
+                ForEach(Array(cells.enumerated()), id: \.offset) { _, date in
+                    cell(date)
+                }
+            }
+            if dailyPnl.isEmpty {
+                Text("아직 날짜별 실현 PnL이 없어. 청산되면 그날 칸에 금액이 떠.")
+                    .font(.caption).foregroundColor(.gray)
+            } else {
+                Text("초록은 수익, 빨강은 손실이야. 금액은 그날 실현 PnL 합계야.")
+                    .font(.caption).foregroundColor(.gray)
+            }
+        }
+        .padding(14)
+        .background(Color.white.opacity(0.05))
+        .cornerRadius(14)
+    }
+
+    @ViewBuilder
+    private func cell(_ date: Date?) -> some View {
+        if let date {
+            let pnl = dailyPnl[key(for: date)]
+            let isToday = calendar.isDateInToday(date)
+            VStack(spacing: 2) {
+                Text("\(calendar.component(.day, from: date))")
+                    .font(.caption.bold())
+                    .foregroundColor(isToday ? teal : .white)
+                if let pnl, pnl != 0 {
+                    Text(String(format: "%+.0f", pnl))
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundColor(pnl > 0 ? .green : .red)
+                        .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                } else {
+                    Text(" ").font(.system(size: 9))
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 5)
+            .background(
+                (pnl ?? 0) > 0 ? Color.green.opacity(0.16)
+                    : ((pnl ?? 0) < 0 ? Color.red.opacity(0.16) : Color.white.opacity(0.03))
+            )
+            .cornerRadius(7)
+            .overlay(
+                RoundedRectangle(cornerRadius: 7)
+                    .stroke(isToday ? teal : Color.clear, lineWidth: 1)
+            )
+        } else {
+            Color.clear.frame(maxWidth: .infinity).padding(.vertical, 5)
         }
     }
 }
