@@ -92,13 +92,13 @@ struct DeskWebView: UIViewRepresentable {
               var tries=0;
               var timer=setInterval(function(){
                 tries++;
-                var els=[].slice.call(document.querySelectorAll('a,button,[role=button],div,span'));
-                var card=els.find(function(e){var t=(e.textContent||'').trim();return t.startsWith('Daniel')&&t.includes('공간');});
-                if(card){card.click();clearInterval(timer);return;}
-                var nav=els.find(function(e){var a=(e.getAttribute&& (e.getAttribute('aria-label')||''));var t=(e.textContent||'').trim();return a.includes('공간')||a.includes('Space')||t==='공간'||t==='Spaces';});
-                if(nav)nav.click();
-                if(tries>80)clearInterval(timer);
-              },500);
+                var els=[].slice.call(document.querySelectorAll('a,button,[role=button]'));
+                var card=els.find(function(e){var t=(e.textContent||'').trim();return t.startsWith('Daniel');});
+                if(card && tries>2){card.click();clearInterval(timer);return;}
+                var nav=els.filter(function(e){var r=e.getBoundingClientRect();return r.top>innerHeight*0.85&&r.left>innerWidth*0.65&&r.left<innerWidth*0.85;});
+                if(nav.length)nav[0].click();
+                if(tries>40)clearInterval(timer);
+              },700);
             })();
             """
             webView.evaluateJavaScript(js, completionHandler: nil)
