@@ -1,6 +1,6 @@
 {
- "updatedAt": "2026-12-16T03:27:29Z",
- "serverNow": 1797391649,
+ "updatedAt": "2026-12-16T03:29:25Z",
+ "serverNow": 1797391765,
  "testMode": true,
  "source": "smc-jadongmaemae-baegteseuteu getPaperTrading+getDanielDecision",
  "equity": 100,
@@ -52,7 +52,7 @@
    "id": 31,
    "asset": "AVAX",
    "direction": "short",
-   "status": "pending",
+   "status": "rejected",
    "kind": "CHoCH",
    "kindLabel": "CHoCH 추세 전환",
    "timeframe": "1m",
@@ -68,15 +68,15 @@
    "roeStopPrice": 5.586215697697794,
    "activationPrice": 5.549068840737077,
    "createdAt": 1797391480,
-   "decidedAt": null,
+   "decidedAt": 1797391756,
    "expiresAt": 1797392380,
    "positionId": null,
    "isSwitch": false,
    "entryPrice": 5.576,
    "price": 5.576,
-   "decisionReason": null,
-   "outcomeNote": null,
-   "reason": "다니엘 판단 대기"
+   "decisionReason": "AVAX 숏 10점·상위 바이어스 -81·정렬 -56·청산맵 아래 65.1%·롱 63.5% 과밀은 숏 쪽이지만, 1·5·15·30분 바이어스가 모두 롱(+0.67~+0.9, 1분 RSI 62)이고 종가 5.580이 EMA50 5.5759 위야. 테이커 1시간 매수 69.5% 순매수·고래 +17 롱 우세로 단기 돈 흐름이 강하게 반대고, 신호도 스윙 5.581을 0.001만 밑돌아 ROE -5% 손절 5.586까지 0.18%뿐이라 노이즈 손절 위험이 커 거절해.",
+   "outcomeNote": "다니엘 거절 — 진입하지 않고 다음 후보를 기다려",
+   "reason": "AVAX 숏 10점·상위 바이어스 -81·정렬 -56·청산맵 아래 65.1%·롱 63.5% 과밀은 숏 쪽이지만, 1·5·15·30분 바이어스가 모두 롱(+0.67~+0.9, 1분 RSI 62)이고 종가 5.580이 EMA50 5.5759 위야. 테이커 1시간 매수 69.5% 순매수·고래 +17 롱 우세로 단기 돈 흐름이 강하게 반대고, 신호도 스윙 5.581을 0.001만 밑돌아 ROE -5% 손절 5.586까지 0.18%뿐이라 노이즈 손절 위험이 커 거절해."
   },
   {
    "id": 30,
@@ -409,73 +409,15 @@
    "reason": "DOT 숏 11점·정렬 -77(8/9 하락)·상위 바이어스 -85, iFVG 재테스트+스윕+EQH, 거래량 5.26배·청산맵 아래 67.6%는 좋지만, 종가가 EMA50 위이고 5분봉 상승·테이커 매수 51~53%·고래 +21 롱 우세라 단기 반등 위험이 있어. 손절 거리 0.18%가 ATR 0.18%와 같아 노이즈 손절 위험도 크고, 이미 DOGE 숏이 ROE +1.0%로 진행 중이라 갈아타기 비용 $1.07+새 왕복비용을 낼 만큼 우위가 크지 않아 거절하고 DOGE 유지."
   }
  ],
- "pending": {
-  "id": 31,
-  "asset": "AVAX",
-  "direction": "short",
-  "status": "pending",
-  "kind": "CHoCH",
-  "kindLabel": "CHoCH 추세 전환",
-  "timeframe": "1m",
-  "score": 10,
-  "priorityScore": 10.77,
-  "proposedEntryPrice": 5.576,
-  "executedEntryPrice": null,
-  "leverage": 15,
-  "maxLeverage": 75,
-  "marginUsd": 100,
-  "notionalUsd": 1499.64,
-  "qty": 269,
-  "roeStopPrice": 5.586215697697794,
-  "activationPrice": 5.549068840737077,
-  "createdAt": 1797391480,
-  "decidedAt": null,
-  "expiresAt": 1797392380,
-  "positionId": null,
-  "isSwitch": false,
-  "entryPrice": 5.576,
-  "price": 5.576,
-  "decisionReason": null,
-  "outcomeNote": null,
-  "reason": "다니엘 판단 대기"
- },
+ "pending": null,
  "danielDecision": {
-  "pending": {
-   "id": 31,
-   "asset": "AVAX",
-   "direction": "short",
-   "status": "pending",
-   "kind": "CHoCH",
-   "kindLabel": "CHoCH 추세 전환",
-   "timeframe": "1m",
-   "score": 10,
-   "priorityScore": 10.77,
-   "proposedEntryPrice": 5.576,
-   "executedEntryPrice": null,
-   "leverage": 15,
-   "maxLeverage": 75,
-   "marginUsd": 100,
-   "notionalUsd": 1499.64,
-   "qty": 269,
-   "roeStopPrice": 5.586215697697794,
-   "activationPrice": 5.549068840737077,
-   "createdAt": 1797391480,
-   "decidedAt": null,
-   "expiresAt": 1797392380,
-   "positionId": null,
-   "isSwitch": false,
-   "entryPrice": 5.576,
-   "price": 5.576,
-   "decisionReason": null,
-   "outcomeNote": null,
-   "reason": "다니엘 판단 대기"
-  },
+  "pending": null,
   "recent": [
    {
     "id": 31,
     "asset": "AVAX",
     "direction": "short",
-    "status": "pending",
+    "status": "rejected",
     "kind": "CHoCH",
     "kindLabel": "CHoCH 추세 전환",
     "timeframe": "1m",
@@ -491,15 +433,15 @@
     "roeStopPrice": 5.586215697697794,
     "activationPrice": 5.549068840737077,
     "createdAt": 1797391480,
-    "decidedAt": null,
+    "decidedAt": 1797391756,
     "expiresAt": 1797392380,
     "positionId": null,
     "isSwitch": false,
     "entryPrice": 5.576,
     "price": 5.576,
-    "decisionReason": null,
-    "outcomeNote": null,
-    "reason": "다니엘 판단 대기"
+    "decisionReason": "AVAX 숏 10점·상위 바이어스 -81·정렬 -56·청산맵 아래 65.1%·롱 63.5% 과밀은 숏 쪽이지만, 1·5·15·30분 바이어스가 모두 롱(+0.67~+0.9, 1분 RSI 62)이고 종가 5.580이 EMA50 5.5759 위야. 테이커 1시간 매수 69.5% 순매수·고래 +17 롱 우세로 단기 돈 흐름이 강하게 반대고, 신호도 스윙 5.581을 0.001만 밑돌아 ROE -5% 손절 5.586까지 0.18%뿐이라 노이즈 손절 위험이 커 거절해.",
+    "outcomeNote": "다니엘 거절 — 진입하지 않고 다음 후보를 기다려",
+    "reason": "AVAX 숏 10점·상위 바이어스 -81·정렬 -56·청산맵 아래 65.1%·롱 63.5% 과밀은 숏 쪽이지만, 1·5·15·30분 바이어스가 모두 롱(+0.67~+0.9, 1분 RSI 62)이고 종가 5.580이 EMA50 5.5759 위야. 테이커 1시간 매수 69.5% 순매수·고래 +17 롱 우세로 단기 돈 흐름이 강하게 반대고, 신호도 스윙 5.581을 0.001만 밑돌아 ROE -5% 손절 5.586까지 0.18%뿐이라 노이즈 손절 위험이 커 거절해."
    },
    {
     "id": 30,
@@ -832,16 +774,16 @@
     "reason": "DOT 숏 11점·정렬 -77(8/9 하락)·상위 바이어스 -85, iFVG 재테스트+스윕+EQH, 거래량 5.26배·청산맵 아래 67.6%는 좋지만, 종가가 EMA50 위이고 5분봉 상승·테이커 매수 51~53%·고래 +21 롱 우세라 단기 반등 위험이 있어. 손절 거리 0.18%가 ATR 0.18%와 같아 노이즈 손절 위험도 크고, 이미 DOGE 숏이 ROE +1.0%로 진행 중이라 갈아타기 비용 $1.07+새 왕복비용을 낼 만큼 우위가 크지 않아 거절하고 DOGE 유지."
    }
   ],
-  "serverNow": 1797391649,
+  "serverNow": 1797391765,
   "ttlSeconds": 900
  },
  "engine": {
   "decision": null,
   "heartbeat": {
    "intervalMinutes": 1,
-   "lastRunAt": 1797391608,
-   "nextRunAt": 1797391668,
-   "note": "대상 코인 16개 스캔 (메이저 16개 전부 · 최대 150배 코인 매매 25배 · 100배 코인 20배 · 75배 코인 15배 · 매분 서버 평가) · 실시간 1분봉 16개 자산 수집 · 신선한 신호 88개 평가 · 새 기록 12개 · AVAX 숏 후보 다니엘 최종 판단 대기 중 (만료까지 13분 · 승인해야 진입) · 뉴스 219건 갱신(코인니스+글로벌) · 티커 16개 갱신 · 거래대금·고래 10개 자산 갱신 (메이저 순환) · 앱 전송(ntfy) 실패: Proxy refused to open a tunnel: 403 Forbidden — 다음 분에 다시 보내",
+   "lastRunAt": 1797391729,
+   "nextRunAt": 1797391789,
+   "note": "대상 코인 16개 스캔 (메이저 16개 전부 · 최대 150배 코인 매매 25배 · 100배 코인 20배 · 75배 코인 15배 · 매분 서버 평가) · 실시간 1분봉 16개 자산 수집 · 신선한 신호 86개 평가 · 새 기록 10개 · AVAX 숏 후보 다니엘 최종 판단 대기 중 (만료까지 11분 · 승인해야 진입) · 뉴스 204건 갱신(코인니스+글로벌) · 티커 16개 갱신 · 거래대금·고래 10개 자산 갱신 (메이저 순환) · 앱 전송(ntfy) 실패: Proxy refused to open a tunnel: 403 Forbidden — 다음 분에 다시 보내",
    "stale": false
   },
   "snapshot": null,
@@ -849,8 +791,8 @@
  },
  "mark": {
   "asset": "BTC",
-  "price": 44648.7,
+  "price": 44646.7,
   "source": "OKX 실시간 티커",
-  "updatedAt": "2026-12-16T03:27:29.841Z"
+  "updatedAt": "2026-12-16T03:29:25.480Z"
  }
 }
