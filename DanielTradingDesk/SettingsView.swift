@@ -27,7 +27,7 @@ struct SettingsView: View {
 
                         infoBlock(
                             title: "이 앱은",
-                            body: "데스크 탭에서 muse.ai에 로그인하면 트레이딩 데스크 Space를 앱 안에서 바로 열 수 있어. 로그인 쿠키는 유지돼서 매번 로그인하지 않아도 돼."
+                            body: "만든 트레이딩 데스크를 그대로 앱 형식으로 옮긴 Daniel 전용 앱이야. 차트·포지션·신호·분석·뉴스·설정으로 나뉘어 있어."
                         )
 
                         infoBlock(
