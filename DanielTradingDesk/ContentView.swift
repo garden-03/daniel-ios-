@@ -89,7 +89,15 @@ struct Candle: Identifiable {
     let volume: Double
 }
 
+struct WhaleBubble: Identifiable {
+    let id = UUID()
+    let price: Double
+    let amount: Double
+    let buy: Bool
+}
+
 struct TradeFlow {
+    var bubbles: [WhaleBubble] = []
     var buyAmount: Double = 0
     var sellAmount: Double = 0
     var largeCount: Int = 0
@@ -140,6 +148,7 @@ struct NewsItem: Identifiable {
     let id = UUID()
     let title: String
     let source: String
+    var category: String = "글로벌"
     let link: String
     let date: String
     let sentiment: Int
@@ -186,6 +195,7 @@ enum DeskService {
             allPV += amount; allV += size
             if amount >= 5000 {
                 flow.largeCount += 1
+                flow.bubbles.append(WhaleBubble(price: price, amount: amount, buy: trade.side == "buy"))
                 whalePV += amount; whaleV += size
                 if trade.side == "buy" { flow.largeBuy += amount } else { flow.largeSell += amount }
             } else {
@@ -213,6 +223,59 @@ enum DeskService {
            let r = try? JSONDecoder().decode(OKXRatioResponse.self, from: data),
            let first = r.data.first, first.count > 1 { extra.longShortRatio = Double(first[1]) ?? 1 }
         return extra
+    }
+
+    // 1h/6h 테이커 매수·매도 거래대금 (OKX rubik 5분 버킷 합산)
+    static func fetchTakerVolumes(symbol: String) async -> (buy1h: Double, sell1h: Double, buy6h: Double, sell6h: Double)? {
+        guard let url = URL(string: "https://www.okx.com/api/v5/rubik/stat/taker-volume?ccy=\(symbol)&instType=CONTRACTS&period=5m"),
+              let (data, _) = try? await URLSession.shared.data(from: url),
+              let r = try? JSONDecoder().decode(OKXRatioResponse.self, from: data), !r.data.isEmpty else { return nil }
+        var buy1h = 0.0, sell1h = 0.0, buy6h = 0.0, sell6h = 0.0
+        for (i, row) in r.data.enumerated() where row.count >= 3 {
+            let sell = Double(row[1]) ?? 0
+            let buy = Double(row[2]) ?? 0
+            if i < 12 { buy1h += buy; sell1h += sell }
+            if i < 72 { buy6h += buy; sell6h += sell }
+        }
+        return (buy1h, sell1h, buy6h, sell6h)
+    }
+
+    // 실제 청산 금액 (최근 체결된 청산 주문 합산)
+    static func fetchLiquidations(symbol: String) async -> (longLiq: Double, shortLiq: Double)? {
+        guard let url = URL(string: "https://www.okx.com/api/v5/public/liquidation-orders?instType=SWAP&instId=\(symbol)-USDT-SWAP&state=filled&limit=100"),
+              let (data, _) = try? await URLSession.shared.data(from: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = obj["data"] as? [[String: Any]] else { return nil }
+        var longLiq = 0.0, shortLiq = 0.0
+        for row in rows {
+            let details = row["details"] as? [[String: Any]] ?? [row]
+            for d in details {
+                let sz = Double(d["sz"] as? String ?? "") ?? 0
+                let px = Double(d["bkPx"] as? String ?? "") ?? Double(d["px"] as? String ?? "") ?? 0
+                let side = (d["side"] as? String ?? "").lowercased()
+                let posSide = (d["posSide"] as? String ?? "").lowercased()
+                if posSide == "long" || side == "sell" { longLiq += sz * px } else { shortLiq += sz * px }
+            }
+        }
+        return (longLiq, shortLiq)
+    }
+
+    // 메이저 24h 거래대금 (USDT)
+    static func fetchVolumes24h() async -> [String: Double] {
+        guard let url = URL(string: "https://www.okx.com/api/v5/market/tickers?instType=SWAP"),
+              let (data, _) = try? await URLSession.shared.data(from: url),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = obj["data"] as? [[String: Any]] else { return [:] }
+        var out: [String: Double] = [:]
+        for row in rows {
+            guard let instId = row["instId"] as? String else { continue }
+            let parts = instId.split(separator: "-")
+            guard parts.count == 3, parts[1] == "USDT", parts[2] == "SWAP" else { continue }
+            let sym = String(parts[0])
+            guard MarketService.majors.contains(sym) else { continue }
+            out[sym] = Double(row["volCcy24h"] as? String ?? "") ?? 0
+        }
+        return out
     }
 
     static func rsi(candles: [Candle], period: Int = 14) -> [Double] {
@@ -352,12 +415,13 @@ enum DeskService {
 final class RSSParser: NSObject, XMLParserDelegate {
     var items: [NewsItem] = []
     private var source: String
+    private var category: String
     private var currentTitle = ""
     private var currentLink = ""
     private var currentDate = ""
     private var element = ""
     private var inItem = false
-    init(source: String) { self.source = source }
+    init(source: String, category: String = "글로벌") { self.source = source; self.category = category }
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String: String] = [:]) {
         element = elementName
         if elementName == "item" { inItem = true; currentTitle = ""; currentLink = ""; currentDate = "" }
@@ -373,7 +437,7 @@ final class RSSParser: NSObject, XMLParserDelegate {
             inItem = false
             let title = currentTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             if !title.isEmpty {
-                items.append(NewsItem(title: title, source: source,
+                items.append(NewsItem(title: title, source: source, category: category,
                                       link: currentLink.trimmingCharacters(in: .whitespacesAndNewlines),
                                       date: String(currentDate.prefix(25)),
                                       sentiment: NewsService.sentiment(title)))
@@ -395,16 +459,19 @@ enum NewsService {
 
     static func fetchAll() async -> [NewsItem] {
         var all: [NewsItem] = []
-        let feeds: [(String, String)] = [
-            ("코인니스", "https://coinness.com/rss"),
-            ("Cointelegraph", "https://cointelegraph.com/rss"),
-            ("Decrypt", "https://decrypt.co/feed"),
-            ("The Block", "https://www.theblock.co/rss.xml")
+        let feeds: [(String, String, String)] = [
+            ("코인니스", "https://coinness.com/rss", "코인니스"),
+            ("Cointelegraph", "https://cointelegraph.com/rss", "글로벌"),
+            ("Decrypt", "https://decrypt.co/feed", "글로벌"),
+            ("The Block", "https://www.theblock.co/rss.xml", "글로벌"),
+            ("CNBC", "https://www.cnbc.com/id/100003114/device/rss/rss.html", "매크로"),
+            ("Bloomberg", "https://feeds.bloomberg.com/markets/news.rss", "매크로"),
+            ("Federal Reserve", "https://www.federalreserve.gov/feeds/press_all.xml", "매크로")
         ]
-        for (source, urlString) in feeds {
+        for (source, urlString, category) in feeds {
             guard let url = URL(string: urlString),
                   let (data, _) = try? await URLSession.shared.data(from: url) else { continue }
-            let delegate = RSSParser(source: source)
+            let delegate = RSSParser(source: source, category: category)
             let parser = XMLParser(data: data)
             parser.delegate = delegate
             if parser.parse() {
@@ -427,13 +494,13 @@ enum NewsService {
                 if let r = Range(match.range(at: 1), in: html) {
                     let title = String(html[r]).trimmingCharacters(in: .whitespacesAndNewlines)
                     if !title.contains("코인니스") || title.count > 15 {
-                        items.append(NewsItem(title: title, source: "코인니스", link: "https://coinness.com", date: "", sentiment: sentiment(title)))
+                        items.append(NewsItem(title: title, source: "코인니스", category: "코인니스", link: "https://coinness.com", date: "", sentiment: sentiment(title)))
                     }
                 }
             }
         }
         if items.isEmpty {
-            items.append(NewsItem(title: "코인니스 실시간 속보 보기", source: "코인니스", link: "https://coinness.com", date: "", sentiment: 0))
+            items.append(NewsItem(title: "코인니스 실시간 속보 보기", source: "코인니스", category: "코인니스", link: "https://coinness.com", date: "", sentiment: 0))
         }
         return items
     }
@@ -446,6 +513,8 @@ enum NotifyService {
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
     }
     static func send(title: String, body: String, id: String) {
+        if UserDefaults.standard.object(forKey: "alertsEnabled") != nil,
+           !UserDefaults.standard.bool(forKey: "alertsEnabled") { return }
         let content = UNMutableNotificationContent()
         content.title = title
         content.body = body
@@ -483,6 +552,18 @@ let teal = Color(red: 0.1, green: 0.85, blue: 0.75)
 
 // MARK: - 계좌 연동 (ntfy 실시간 + state.json 폴백)
 
+struct FillRow: Identifiable {
+    let id = UUID()
+    var time: String = ""
+    var symbol: String = ""
+    var side: String = ""
+    var price: String = "-"
+    var qty: String = "-"
+    var fee: String = "-"
+    var pnl: String = "-"
+    var reason: String = ""
+}
+
 struct AccountState {
     var equity: Double = 100
     var available: Double = 100
@@ -494,6 +575,9 @@ struct AccountState {
     var positionSymbol: String? = nil
     var positionRows: [(String, String)] = []
     var fills: [String] = []
+    var fillRows: [FillRow] = []
+    var pendingText: String = ""
+    var comments: [String] = []
     var dailyPnl: [String: Double] = [:]
     var decisions: [String] = []
     var synced: Bool = false
@@ -587,6 +671,27 @@ enum AccountService {
         }
         let fillRows = array(root, ["fills", "fillHistory", "trades", "history"])
         st.fills = fillRows.prefix(20).map { line(dict($0)) }
+        st.fillRows = fillRows.prefix(20).map { item in
+            let d = dict(item)
+            var row = FillRow()
+            row.time = str(d, ["time", "createdAt", "filledAt", "date", "timestamp"]) ?? ""
+            row.symbol = str(d, ["symbol", "asset", "coin"]) ?? ""
+            row.side = str(d, ["direction", "side", "action"]) ?? ""
+            row.price = fmtNum(num(d, ["price", "entryPrice", "exitPrice", "fillPrice"]))
+            row.qty = fmtNum(num(d, ["quantity", "qty", "size", "amount"]))
+            row.fee = num(d, ["fee", "fees"]).map { fmtMoney($0) } ?? "-"
+            row.pnl = num(d, ["realizedPnl", "pnl"]).map { fmtSignedMoney($0) } ?? "-"
+            row.reason = str(d, ["reason", "note"]) ?? ""
+            return row
+        }
+        if let pending = firstDict(root, ["pending", "pendingDecision", "candidate"]) {
+            st.pendingText = line(pending)
+        } else {
+            st.pendingText = str(root, ["pendingText", "pending"]) ?? ""
+        }
+        st.comments = array(root, ["comments", "commentary", "feed"]).prefix(10).map {
+            str(dict($0), ["text", "comment", "message"]) ?? line(dict($0))
+        }.filter { !$0.isEmpty }
         st.dailyPnl = parseDailyPnl(root: root, fillRows: fillRows)
         st.decisions = array(root, ["decisions", "danielDecisions", "decisionHistory", "recent"]).prefix(20).map { line(dict($0)) }
         st.synced = true
@@ -726,11 +831,11 @@ struct ContentView: View {
                 case 0: ChartTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account)
                 case 1: PositionTab(signalText: signalText, lastEval: lastEval, account: account)
                 case 2: CalendarTab(signalText: signalText, lastEval: lastEval, account: account)
-                case 3: SignalTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account)
-                case 4: AnalysisTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account)
+                case 3: SignalTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account, onSelect: { tab = 0 })
+                case 4: AnalysisTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account, onSelect: { tab = 0 })
                 case 5: NewsTab(signalText: signalText, lastEval: lastEval, account: account)
                 case 6: DanielChatTab(signalText: signalText, lastEval: lastEval, account: account)
-                default: SettingsView()
+                default: SettingsTab(signalText: signalText, lastEval: lastEval, account: account)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -813,8 +918,10 @@ struct DeskHeader: View {
                             .background(teal.opacity(0.15)).cornerRadius(6)
                             .lineLimit(1)
                     }
-                    Text("● 실행 중 · \(account.hasPosition ? "포지션 보유 중 · \(account.positionText)" : "관망")\(lastEvalText) · 앱을 닫아도 매분 평가")
-                        .font(.caption2).foregroundColor(.gray)
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        Text("● 실행 중 · \(account.hasPosition ? "포지션 보유 중 · \(account.positionText)" : "관망")\(lastEvalText)\(nextEvalText) · 앱을 닫아도 매분 평가")
+                            .font(.caption2).foregroundColor(.gray)
+                    }
                 }
                 Spacer()
                 Text("모의 선물")
@@ -823,11 +930,13 @@ struct DeskHeader: View {
                     .overlay(Capsule().stroke(Color.gray.opacity(0.5)))
             }
             HStack(spacing: 0) {
-                accountCell(title: "자산 (USDT)", value: fmtMoney(account.equity), sub: account.synced ? "실시간 연동" : "오늘 +0.00$")
+                accountCell(title: "자산 (USDT)", value: fmtMoney(account.equity), sub: account.synced ? "실시간 연동" : "연동 대기")
                 Divider().frame(height: 44).background(Color.gray.opacity(0.4))
-                accountCell(title: "가용 잔고", value: fmtMoney(account.available), sub: "사용 증거금 \(fmtMoney(account.usedMargin))")
+                accountCell(title: "가용 잔고", value: fmtMoney(account.available), sub: "사용 가능")
                 Divider().frame(height: 44).background(Color.gray.opacity(0.4))
-                accountCell(title: "미실현 PnL", value: fmtSignedMoney(account.unrealizedPnl), sub: account.positionText)
+                accountCell(title: "사용 증거금", value: fmtMoney(account.usedMargin), sub: account.hasPosition ? account.positionText : "포지션 없음")
+                Divider().frame(height: 44).background(Color.gray.opacity(0.4))
+                accountCell(title: "미실현 PnL", value: fmtSignedMoney(account.unrealizedPnl), sub: account.hasPosition ? String(format: "ROE %+.2f%%", account.posRoe) : "관망 중")
             }
             .padding(.vertical, 8)
             .background(Color.white.opacity(0.05))
@@ -836,8 +945,14 @@ struct DeskHeader: View {
     }
 
     private var lastEvalText: String {
+        guard let lastEval else { return " · 최근 평가 데이터 없음" }
+        return " · 최근 평가 \(lastEval.formatted(date: .omitted, time: .shortened))"
+    }
+
+    private var nextEvalText: String {
         guard let lastEval else { return "" }
-        return " · 마지막 평가 \(lastEval.formatted(date: .omitted, time: .shortened))"
+        let remain = max(0, Int(lastEval.addingTimeInterval(60).timeIntervalSinceNow))
+        return " · 다음 평가 \(remain)초"
     }
 
     private func accountCell(title: String, value: String, sub: String) -> some View {
@@ -847,7 +962,7 @@ struct DeskHeader: View {
             Text(sub).font(.caption2).foregroundColor(.gray)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 7)
     }
 }
 
@@ -869,6 +984,13 @@ struct ChartTab: View {
     @State private var showEMA = true
     @State private var showWhale = true
     @State private var showRSI = true
+    @State private var showBubbles = true
+    @State private var showWhaleAvg = true
+    @State private var showVWAP = true
+    @State private var showLiqMap = true
+    @State private var showBOS = true
+    @State private var showVolume = true
+    @State private var showIndicatorSheet = false
     @State private var updatedAt: Date? = nil
     @State private var alertedSignal = ""
 
@@ -941,14 +1063,23 @@ struct ChartTab: View {
                             }
                         }
                         Spacer()
+                        Button { showIndicatorSheet = true } label: {
+                            Label("지표 설정", systemImage: "slider.horizontal.3")
+                                .font(.caption.bold()).foregroundColor(teal)
+                        }
                         Text("롱 \(smc.scoreLong)점 · 숏 \(smc.scoreShort)점")
                             .font(.caption.bold()).foregroundColor(.white)
                     }
+                    .sheet(isPresented: $showIndicatorSheet) { indicatorSheet }
                     Text("고래 버블·고래 평단·전체/개미 VWAP·청산맵 밴드·SMC 구간·BOS/CHoCH·유동성 스윕·EQH/EQL·EMA50·거래량·RSI 패널")
                         .font(.caption2).foregroundColor(.gray)
 
-                    CandleChartView(candles: candles, smc: smc, flow: flow, extra: extra,
-                                    showSMC: showSMC, showEMA: showEMA, showWhale: showWhale)
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        CandleChartView(candles: candles, smc: smc, flow: flow, extra: extra, account: account, symbol: symbol, barSeconds: barSeconds,
+                                        showSMC: showSMC, showEMA: showEMA, showWhale: showWhale,
+                                        showBubbles: showBubbles, showWhaleAvg: showWhaleAvg, showVWAP: showVWAP,
+                                        showLiqMap: showLiqMap, showBOS: showBOS, showVolume: showVolume)
+                    }
                         .frame(height: 340)
                         .background(Color.white.opacity(0.03))
                         .cornerRadius(12)
@@ -961,6 +1092,8 @@ struct ChartTab: View {
                     }
 
                     checklistView
+
+                    commentFeed
 
                     Text("풀 시드 · 손절 ROE -5% · 수익 상한 없음 · 복리 · OKX 데이터(바이비트 대체)")
                         .font(.caption2).foregroundColor(.gray)
@@ -982,11 +1115,80 @@ struct ChartTab: View {
 
     private var barLabel: String { bars.first(where: { $0.value == bar })?.label ?? bar }
 
+    private var barSeconds: Double {
+        switch bar {
+        case "1m": return 60
+        case "5m": return 300
+        case "15m": return 900
+        case "30m": return 1800
+        case "1H": return 3600
+        case "4H": return 14400
+        case "1D": return 86400
+        case "1W": return 604800
+        default: return 2592000
+        }
+    }
+
+    private var indicatorSheet: some View {
+        NavigationStack {
+            Form {
+                Toggle("고래 버블", isOn: $showBubbles)
+                Toggle("고래 평단선", isOn: $showWhaleAvg)
+                Toggle("VWAP 선 (전체/개미)", isOn: $showVWAP)
+                Toggle("청산맵 밴드", isOn: $showLiqMap)
+                Toggle("SMC 구간 (FVG/OB)", isOn: $showSMC)
+                Toggle("BOS · CHoCH · SWEEP · EQH/EQL 라벨", isOn: $showBOS)
+                Toggle("EMA50", isOn: $showEMA)
+                Toggle("RSI 패널", isOn: $showRSI)
+                Toggle("거래량", isOn: $showVolume)
+            }
+            .navigationTitle("지표 설정")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("닫기") { showIndicatorSheet = false }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private var commentFeed: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("다니엘 코멘트").font(.subheadline.bold()).foregroundColor(.white)
+            if !account.pendingText.isEmpty {
+                Text("판단 대기: \(account.pendingText)").font(.caption).foregroundColor(.yellow)
+            }
+            let lines = account.comments + account.decisions.prefix(3).map { "판단: \($0)" } + account.fills.prefix(2).map { "체결: \($0)" }
+            if lines.isEmpty {
+                Text("아직 코멘트 데이터 없음 · 신호가 통과하면 판단 이유가 여기 떠.")
+                    .font(.caption).foregroundColor(.gray)
+            } else {
+                ForEach(Array(lines.prefix(6).enumerated()), id: \.offset) { _, line in
+                    HStack(alignment: .top, spacing: 8) {
+                        AnimatedAvatar(size: 24)
+                        Text(line).font(.caption).foregroundColor(.white)
+                        Spacer()
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(Color.white.opacity(0.05))
+        .cornerRadius(12)
+    }
+
     private func applyPreset(_ p: Int) {
         preset = p
         showSMC = p != 3
+        showBOS = p != 3
         showEMA = p == 1 || p == 2
         showWhale = p == 1 || p == 4
+        showBubbles = p == 1 || p == 4
+        showWhaleAvg = p == 1 || p == 4
+        showVWAP = p != 2
+        showLiqMap = p == 1 || p == 2
+        showVolume = p != 3
         showRSI = p != 4
     }
 
@@ -1086,9 +1288,18 @@ struct CandleChartView: View {
     let smc: SMCResult
     let flow: TradeFlow
     let extra: MarketExtra
+    var account: AccountState = AccountState()
+    var symbol: String = ""
+    var barSeconds: Double = 60
     var showSMC: Bool = true
     var showEMA: Bool = true
     var showWhale: Bool = true
+    var showBubbles: Bool = true
+    var showWhaleAvg: Bool = true
+    var showVWAP: Bool = true
+    var showLiqMap: Bool = true
+    var showBOS: Bool = true
+    var showVolume: Bool = true
     @State private var offsetCandles: Int = 0
     @State private var visibleTarget: Int = 90
     @State private var dragStartOffset: Int = 0
@@ -1131,7 +1342,7 @@ struct CandleChartView: View {
             }
 
             // 청산맵 밴드 추정: 현재가 아래 롱 청산, 위 숏 청산
-            if let last = visible.last {
+            if showLiqMap, let last = visible.last {
                 let below = CGRect(x: 0, y: y(last.close * 0.99), width: size.width, height: max(y(last.close * 0.975) - y(last.close * 0.99), 2))
                 context.fill(Path(below), with: .color(Color.red.opacity(0.13)))
                 context.draw(Text("아래 롱청산 \(String(format: "%.1f", extra.longPct))%").font(.system(size: 8)).foregroundColor(.red),
@@ -1167,9 +1378,11 @@ struct CandleChartView: View {
                 let bottom = y(min(candle.open, candle.close))
                 let body = CGRect(x: cx - bodyWidth / 2, y: top, width: bodyWidth, height: max(bottom - top, 1))
                 context.fill(Path(body), with: .color(color))
-                let volumeHeight = CGFloat(candle.volume / maxVolume) * (size.height - volumeTop)
-                let volumeRect = CGRect(x: cx - bodyWidth / 2, y: size.height - volumeHeight, width: bodyWidth, height: volumeHeight)
-                context.fill(Path(volumeRect), with: .color(color.opacity(0.45)))
+                if showVolume {
+                    let volumeHeight = CGFloat(candle.volume / maxVolume) * (size.height - volumeTop)
+                    let volumeRect = CGRect(x: cx - bodyWidth / 2, y: size.height - volumeHeight, width: bodyWidth, height: volumeHeight)
+                    context.fill(Path(volumeRect), with: .color(color.opacity(0.45)))
+                }
             }
 
             // EMA50
@@ -1185,7 +1398,7 @@ struct CandleChartView: View {
             }
 
             // 이벤트 라벨
-            if showSMC {
+            if showBOS {
                 for event in smc.events where event.index >= start {
                     let ex = x(event.index)
                     let ey = y(event.price)
@@ -1201,11 +1414,12 @@ struct CandleChartView: View {
 
             // VWAP 선
             if showWhale {
-                let lines: [(Double, String, Color)] = [
-                    (flow.whaleVwap, "고래 평단", .yellow),
-                    (flow.allVwap, "전체 VWAP", .cyan),
-                    (flow.retailVwap, "개미 VWAP", .orange)
-                ]
+                var lines: [(Double, String, Color)] = []
+                if showWhaleAvg { lines.append((flow.whaleVwap, "고래 평단", .yellow)) }
+                if showVWAP {
+                    lines.append((flow.allVwap, "전체 VWAP", .cyan))
+                    lines.append((flow.retailVwap, "개미 VWAP", .orange))
+                }
                 for (price, label, color) in lines where price > minPrice && price < maxPrice {
                     var line = Path()
                     line.move(to: CGPoint(x: 0, y: y(price)))
@@ -1216,14 +1430,58 @@ struct CandleChartView: View {
                 }
             }
 
+            // 고래 버블: 큰 체결 가격 위치에 금액 비례 원
+            if showBubbles {
+                let maxAmount = flow.bubbles.map { $0.amount }.max() ?? 1
+                for (i, bubble) in flow.bubbles.suffix(40).enumerated() where bubble.price > minPrice && bubble.price < maxPrice {
+                    let bx = size.width * CGFloat(i + 1) / CGFloat(min(flow.bubbles.count, 40) + 1)
+                    let radius = 3 + CGFloat(bubble.amount / maxAmount) * 11
+                    let rect = CGRect(x: bx - radius, y: y(bubble.price) - radius, width: radius * 2, height: radius * 2)
+                    let color = bubble.buy ? teal : Color.red
+                    context.fill(Path(ellipseIn: rect), with: .color(color.opacity(0.35)))
+                    context.stroke(Path(ellipseIn: rect), with: .color(color.opacity(0.8)), lineWidth: 1)
+                    if bubble.amount >= 50000 {
+                        context.draw(Text(fmtMoney(bubble.amount)).font(.system(size: 7).bold()).foregroundColor(color),
+                                     at: CGPoint(x: bx, y: y(bubble.price) - radius - 6))
+                    }
+                }
+            }
+
+            // 포지션 선: 평단/손절/본전/+1R/청산가
+            if account.hasPosition, account.positionSymbol == symbol, account.posAvg > 0 {
+                let isLong = account.posDirection == "롱"
+                let stopDist = account.posStop > 0 ? abs(account.posAvg - account.posStop) : account.posAvg * 0.003
+                let oneR = isLong ? account.posAvg + stopDist : account.posAvg - stopDist
+                let posLines: [(Double, String, Color)] = [
+                    (account.posAvg, "평단", .white),
+                    (account.posStop, "손절", .red),
+                    (account.posAvg, "본전", .gray),
+                    (oneR, "+1R", .green),
+                    (account.posLiq, "청산가", .orange)
+                ]
+                for (price, label, color) in posLines where price > minPrice && price < maxPrice && price > 0 {
+                    var line = Path()
+                    line.move(to: CGPoint(x: 0, y: y(price)))
+                    line.addLine(to: CGPoint(x: size.width, y: y(price)))
+                    context.stroke(line, with: .color(color.opacity(0.85)), style: StrokeStyle(lineWidth: 0.9, dash: label == "평단" ? [CGFloat]() : [6, 3]))
+                    context.draw(Text("\(label) \(fmtPrice(price))").font(.system(size: 8).bold()).foregroundColor(color),
+                                 at: CGPoint(x: size.width - 64, y: y(price) - 7))
+                }
+            }
+
             if let last = visible.last {
                 let lastY = y(last.close)
                 var line = Path()
                 line.move(to: CGPoint(x: 0, y: lastY))
                 line.addLine(to: CGPoint(x: size.width, y: lastY))
                 context.stroke(line, with: .color(Color.yellow.opacity(0.7)), style: StrokeStyle(lineWidth: 0.7, dash: [4, 4]))
-                context.draw(Text(fmtPrice(last.close)).font(.system(size: 9).bold()).foregroundColor(.black),
-                             at: CGPoint(x: size.width - 34, y: lastY))
+                // 현재가 박스 + 다음 캔들 카운트다운
+                let remain = max(0, Int(barSeconds - Date().timeIntervalSince1970.truncatingRemainder(dividingBy: barSeconds)))
+                let boxText = "\(fmtPrice(last.close)) · \(remain / 60):\(String(format: "%02d", remain % 60))"
+                let box = CGRect(x: size.width - 96, y: lastY - 10, width: 94, height: 20)
+                context.fill(Path(roundedRect: box, cornerRadius: 4), with: .color(Color.yellow))
+                context.draw(Text(boxText).font(.system(size: 9).bold()).foregroundColor(.black),
+                             at: CGPoint(x: box.midX, y: box.midY))
             }
             if offsetCandles > 0 {
                 context.draw(Text("과거 \(offsetCandles)캔들 · 더블탭 리셋").font(.system(size: 9).bold()).foregroundColor(.yellow),
@@ -1311,7 +1569,7 @@ struct PositionTab: View {
                     DeskHeader(signalText: signalText, lastEval: lastEval, account: account)
                     positionCard
 
-                    PnlCalendarView(dailyPnl: account.dailyPnl)
+                    PnlCalendarView(dailyPnl: account.dailyPnl, fillRows: account.fillRows, equity: account.equity)
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("다니엘 판단 기록").font(.headline).foregroundColor(.white)
@@ -1330,12 +1588,36 @@ struct PositionTab: View {
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("체결 기록").font(.headline).foregroundColor(.white)
-                        if account.fills.isEmpty {
-                            Text("아직 체결이 없어.")
+                        if account.fillRows.isEmpty {
+                            Text("체결 데이터 없음 · 아직 체결이 없어.")
                                 .font(.subheadline).foregroundColor(.gray)
                         } else {
-                            ForEach(Array(account.fills.enumerated()), id: \.offset) { _, item in
-                                Text(item).font(.subheadline).foregroundColor(.white)
+                            HStack(spacing: 4) {
+                                Text("시간").frame(width: 52, alignment: .leading)
+                                Text("코인/방향").frame(width: 74, alignment: .leading)
+                                Text("가격").frame(maxWidth: .infinity, alignment: .trailing)
+                                Text("수량").frame(width: 56, alignment: .trailing)
+                                Text("수수료").frame(width: 52, alignment: .trailing)
+                                Text("실현PnL").frame(width: 62, alignment: .trailing)
+                            }
+                            .font(.caption2.bold()).foregroundColor(.gray)
+                            ForEach(account.fillRows) { fill in
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 4) {
+                                        Text(String(fill.time.suffix(8))).frame(width: 52, alignment: .leading)
+                                        Text("\(fill.symbol) \(fill.side)").frame(width: 74, alignment: .leading)
+                                        Text(fill.price).frame(maxWidth: .infinity, alignment: .trailing)
+                                        Text(fill.qty).frame(width: 56, alignment: .trailing)
+                                        Text(fill.fee).frame(width: 52, alignment: .trailing)
+                                        Text(fill.pnl).frame(width: 62, alignment: .trailing)
+                                            .foregroundColor(fill.pnl.hasPrefix("-") ? .red : .green)
+                                    }
+                                    .font(.caption).foregroundColor(.white).monospacedDigit().lineLimit(1)
+                                    if !fill.reason.isEmpty {
+                                        Text(fill.reason).font(.caption2).foregroundColor(.gray)
+                                    }
+                                }
+                                Divider().background(Color.gray.opacity(0.25))
                             }
                         }
                     }
@@ -1440,7 +1722,7 @@ struct CalendarTab: View {
             ScrollView {
                 VStack(spacing: 12) {
                     DeskHeader(signalText: signalText, lastEval: lastEval, account: account)
-                    PnlCalendarView(dailyPnl: account.dailyPnl)
+                    PnlCalendarView(dailyPnl: account.dailyPnl, fillRows: account.fillRows, equity: account.equity)
                 }
                 .padding(14)
             }
@@ -1453,7 +1735,10 @@ struct CalendarTab: View {
 
 struct PnlCalendarView: View {
     var dailyPnl: [String: Double] = [:]
+    var fillRows: [FillRow] = []
+    var equity: Double = 0
     @State private var monthOffset: Int = 0
+    @State private var selectedKey: String? = nil
 
     private var calendar: Calendar {
         var c = Calendar(identifier: .gregorian)
@@ -1483,6 +1768,14 @@ struct PnlCalendarView: View {
         let prefix = String(key(for: monthDate).prefix(7))
         return dailyPnl.filter { $0.key.hasPrefix(prefix) }.values.reduce(0, +)
     }
+    private var monthValues: [Double] {
+        let prefix = String(key(for: monthDate).prefix(7))
+        return dailyPnl.filter { $0.key.hasPrefix(prefix) }.values.filter { $0 != 0 }
+    }
+    private var winDays: Int { monthValues.filter { $0 > 0 }.count }
+    private var loseDays: Int { monthValues.filter { $0 < 0 }.count }
+    private var bestDay: Double? { monthValues.max() }
+    private var worstDay: Double? { monthValues.min() }
     private var cells: [Date?] {
         guard let range = calendar.range(of: .day, in: .month, for: monthDate) else { return [] }
         let firstWeekday = calendar.component(.weekday, from: monthDate) // 1=일
@@ -1511,10 +1804,19 @@ struct PnlCalendarView: View {
             HStack {
                 Text("월 합계").font(.caption).foregroundColor(.gray)
                 Spacer()
-                Text(fmtMoney(monthTotal))
+                Text(fmtSignedMoney(monthTotal))
                     .font(.subheadline.bold())
                     .foregroundColor(monthTotal > 0 ? .green : (monthTotal < 0 ? .red : .gray))
                     .monospacedDigit()
+            }
+            HStack(spacing: 12) {
+                Text("수익일 \(winDays)일").font(.caption2).foregroundColor(.green)
+                Text("손실일 \(loseDays)일").font(.caption2).foregroundColor(.red)
+                Text("최고 \(bestDay.map { fmtSignedMoney($0) } ?? "데이터 없음")").font(.caption2).foregroundColor(.gray)
+                Text("최악 \(worstDay.map { fmtSignedMoney($0) } ?? "데이터 없음")").font(.caption2).foregroundColor(.gray)
+                Spacer()
+                Button("오늘") { monthOffset = 0; selectedKey = key(for: Date()) }
+                    .font(.caption2.bold()).foregroundColor(teal)
             }
             HStack(spacing: 4) {
                 ForEach(["일", "월", "화", "수", "목", "금", "토"], id: \.self) { d in
@@ -1529,11 +1831,33 @@ struct PnlCalendarView: View {
                 }
             }
             if dailyPnl.isEmpty {
-                Text("아직 날짜별 실현 PnL이 없어. 청산되면 그날 칸에 금액이 떠.")
+                Text("날짜별 PnL 데이터 없음 · 청산되면 그날 칸에 금액이 떠.")
                     .font(.caption).foregroundColor(.gray)
             } else {
-                Text("초록은 수익, 빨강은 손실이야. 금액은 그날 실현 PnL 합계야.")
+                Text("초록은 수익, 빨강은 손실이야. 날짜를 누르면 상세가 떠.")
                     .font(.caption).foregroundColor(.gray)
+            }
+            if let selectedKey {
+                Divider().background(Color.gray.opacity(0.4))
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack {
+                        Text("\(selectedKey) 상세").font(.subheadline.bold()).foregroundColor(.white)
+                        Spacer()
+                        Text(dailyPnl[selectedKey].map { fmtSignedMoney($0) } ?? "데이터 없음")
+                            .font(.subheadline.bold())
+                            .foregroundColor((dailyPnl[selectedKey] ?? 0) >= 0 ? .green : .red)
+                            .monospacedDigit()
+                    }
+                    let dayFills = fillRows.filter { $0.time.hasPrefix(selectedKey) }
+                    if dayFills.isEmpty {
+                        Text("이 날짜 체결 상세 데이터 없음").font(.caption).foregroundColor(.gray)
+                    } else {
+                        ForEach(dayFills) { fill in
+                            Text("\(fill.symbol) \(fill.side) · \(fill.price) · 수량 \(fill.qty) · 실현 \(fill.pnl)\(fill.reason.isEmpty ? "" : " · \(fill.reason)")")
+                                .font(.caption).foregroundColor(.white)
+                        }
+                    }
+                }
             }
         }
         .padding(14)
@@ -1570,8 +1894,9 @@ struct PnlCalendarView: View {
             .cornerRadius(7)
             .overlay(
                 RoundedRectangle(cornerRadius: 7)
-                    .stroke(isToday ? teal : Color.clear, lineWidth: 1)
+                    .stroke(selectedKey == key(for: date) ? Color.yellow : (isToday ? teal : Color.clear), lineWidth: 1)
             )
+            .onTapGesture { selectedKey = key(for: date) }
         } else {
             Color.clear.frame(maxWidth: .infinity).padding(.vertical, 5)
         }
@@ -1706,6 +2031,7 @@ struct SignalTab: View {
     var signalText: String
     var lastEval: Date?
     var account: AccountState = AccountState()
+    var onSelect: () -> Void = {}
     @State private var scores: [String: SMCResult] = [:]
     @State private var flows: [String: TradeFlow] = [:]
 
@@ -1716,6 +2042,9 @@ struct SignalTab: View {
                     DeskHeader(signalText: signalText, lastEval: lastEval, account: account)
                     Text("신호 피드 · 메이저 16개 · 점수 9 이상 + 상위 방향 일치 시 다니엘 판단 대기")
                         .font(.caption).foregroundColor(.gray)
+                    if coins.isEmpty {
+                        Text("메이저 시세 데이터 없음 · 불러오는 중").font(.caption).foregroundColor(.gray)
+                    }
                     ForEach(coins) { coin in
                         signalCard(coin)
                     }
@@ -1725,7 +2054,12 @@ struct SignalTab: View {
             .background(Color.black)
             .navigationTitle("신호")
             .navigationBarTitleDisplayMode(.inline)
-            .task { await scan() }
+            .task {
+                while !Task.isCancelled {
+                    await scan()
+                    try? await Task.sleep(nanoseconds: 60_000_000_000)
+                }
+            }
             .refreshable { await scan() }
         }
     }
@@ -1736,7 +2070,7 @@ struct SignalTab: View {
         let short = smc?.scoreShort ?? 0
         let best = max(long, short)
         let dirLong = long >= short
-        return Button { symbol = coin.symbol } label: {
+        return Button { symbol = coin.symbol; onSelect() } label: {
             VStack(alignment: .leading, spacing: 6) {
                 HStack {
                     Text("\(coin.symbol) / USDT · \(leverage(for: coin.symbol))배")
@@ -1744,6 +2078,8 @@ struct SignalTab: View {
                     Text(dirLong ? "롱" : "숏")
                         .font(.caption.bold())
                         .foregroundColor(dirLong ? teal : .red)
+                    Text("롱 \(long) · 숏 \(short)")
+                        .font(.caption2).foregroundColor(.gray)
                     Spacer()
                     Text("\(best)점")
                         .font(.headline.bold())
@@ -1755,8 +2091,8 @@ struct SignalTab: View {
                         .monospacedDigit()
                 }
                 if let smc {
-                    HStack(spacing: 10) {
-                        ForEach(Array(smc.checklist.prefix(5).enumerated()), id: \.offset) { _, item in
+                    LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 4) {
+                        ForEach(Array(smc.checklist.enumerated()), id: \.offset) { _, item in
                             Text("\(item.1 ? "✓" : "✕") \(item.0)")
                                 .font(.caption2)
                                 .foregroundColor(item.1 ? teal : .gray)
@@ -1766,7 +2102,7 @@ struct SignalTab: View {
                         .font(.caption2)
                         .foregroundColor(best >= 9 ? teal : .gray)
                 } else {
-                    Text("스캔 중…").font(.caption2).foregroundColor(.gray)
+                    Text("점수 데이터 없음 · 스캔 중…").font(.caption2).foregroundColor(.gray)
                 }
             }
             .padding(12)
@@ -1792,8 +2128,13 @@ struct AnalysisTab: View {
     var signalText: String
     var lastEval: Date?
     var account: AccountState = AccountState()
+    var onSelect: () -> Void = {}
     @State private var extra = MarketExtra()
     @State private var flow = TradeFlow()
+    @State private var taker: (buy1h: Double, sell1h: Double, buy6h: Double, sell6h: Double)? = nil
+    @State private var liquidations: (longLiq: Double, shortLiq: Double)? = nil
+    @State private var volumes24h: [String: Double] = [:]
+    @State private var scores: [String: SMCResult] = [:]
 
     var body: some View {
         NavigationStack {
@@ -1824,6 +2165,24 @@ struct AnalysisTab: View {
                             .font(.caption).foregroundColor(.gray)
                         Text("고래 매수 \(fmtMoney(flow.largeBuy)) · 고래 매도 \(fmtMoney(flow.largeSell)) · 큰 체결 \(flow.largeCount)건")
                             .font(.caption).foregroundColor(.gray)
+                        Text("고래 방향: \(flow.buyPct >= 50 ? "롱 우세" : "숏 우세") · 최근 체결 매수 \(fmtMoney(flow.buyAmount)) / 매도 \(fmtMoney(flow.sellAmount))")
+                            .font(.caption).foregroundColor(.gray)
+                        if let taker {
+                            Text("1시간 거래대금 매수 \(fmtMoney(taker.buy1h)) · 매도 \(fmtMoney(taker.sell1h)) · 순\(taker.buy1h >= taker.sell1h ? "매수" : "매도") \(fmtMoney(abs(taker.buy1h - taker.sell1h)))")
+                                .font(.caption).foregroundColor(.gray)
+                            Text("6시간 거래대금 매수 \(fmtMoney(taker.buy6h)) · 매도 \(fmtMoney(taker.sell6h)) · 순\(taker.buy6h >= taker.sell6h ? "매수" : "매도") \(fmtMoney(abs(taker.buy6h - taker.sell6h)))")
+                                .font(.caption).foregroundColor(.gray)
+                        } else {
+                            Text("1시간/6시간 거래대금 데이터 없음").font(.caption).foregroundColor(.gray)
+                        }
+                        Text("롱 추정금액 \(fmtMoney(extra.oiUsd * extra.longPct / 100)) · 숏 추정금액 \(fmtMoney(extra.oiUsd * (100 - extra.longPct) / 100)) (OI·계정비 추정)")
+                            .font(.caption).foregroundColor(.gray)
+                        if let liquidations {
+                            Text("실제 청산금액 롱 \(fmtMoney(liquidations.longLiq)) · 숏 \(fmtMoney(liquidations.shortLiq)) (최근 청산 주문)")
+                                .font(.caption).foregroundColor(.gray)
+                        } else {
+                            Text("실제 청산금액 데이터 없음").font(.caption).foregroundColor(.gray)
+                        }
                         Text("청산맵은 OI·계정비 기반 추정치야. 실제 포지션별 청산가가 아니야.")
                             .font(.caption2).foregroundColor(.gray)
                     }
@@ -1840,22 +2199,36 @@ struct AnalysisTab: View {
                     .background(Color.white.opacity(0.05))
                     .cornerRadius(14)
 
-                    Text("자산 랭킹 · 메이저 16개")
+                    Text("자산 랭킹 · 메이저 16개 (가격/24h/거래대금/점수)")
                         .font(.headline).foregroundColor(.white)
+                    if coins.isEmpty {
+                        Text("자산 랭킹 데이터 없음 · 불러오는 중").font(.caption).foregroundColor(.gray)
+                    }
                     ForEach(Array(coins.sorted { abs($0.change24hPct) > abs($1.change24hPct) }.enumerated()), id: \.element.id) { index, coin in
-                        Button { symbol = coin.symbol } label: {
-                            HStack {
+                        Button { symbol = coin.symbol; onSelect() } label: {
+                            HStack(spacing: 6) {
                                 Text("\(index + 1)").font(.caption).foregroundColor(.gray)
-                                    .frame(width: 24, alignment: .leading)
-                                Text(coin.symbol).font(.headline).foregroundColor(.white)
-                                Text("\(leverage(for: coin.symbol))배").font(.caption2).foregroundColor(.gray)
+                                    .frame(width: 20, alignment: .leading)
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(coin.symbol).font(.headline).foregroundColor(.white)
+                                    Text("\(leverage(for: coin.symbol))배").font(.caption2).foregroundColor(.gray)
+                                }
+                                .frame(width: 52, alignment: .leading)
                                 Spacer()
-                                Text(fmtPrice(coin.price)).foregroundColor(.white).monospacedDigit()
-                                Text(String(format: "%+.2f%%", coin.change24hPct))
-                                    .font(.caption.bold())
-                                    .foregroundColor(coin.change24hPct >= 0 ? .green : .red)
-                                    .monospacedDigit()
-                                    .frame(width: 70, alignment: .trailing)
+                                VStack(alignment: .trailing, spacing: 1) {
+                                    Text(fmtPrice(coin.price)).foregroundColor(.white).monospacedDigit()
+                                    Text(String(format: "%+.2f%%", coin.change24hPct))
+                                        .font(.caption.bold())
+                                        .foregroundColor(coin.change24hPct >= 0 ? .green : .red)
+                                        .monospacedDigit()
+                                }
+                                VStack(alignment: .trailing, spacing: 1) {
+                                    Text(volumes24h[coin.symbol].map { fmtMoney($0) } ?? "데이터 없음")
+                                        .font(.caption).foregroundColor(.gray).monospacedDigit()
+                                    Text(scores[coin.symbol].map { "롱 \($0.scoreLong) · 숏 \($0.scoreShort)" } ?? "점수 없음")
+                                        .font(.caption2).foregroundColor(teal)
+                                }
+                                .frame(width: 92, alignment: .trailing)
                             }
                             .padding(.vertical, 6)
                         }
@@ -1866,13 +2239,22 @@ struct AnalysisTab: View {
             .background(Color.black)
             .navigationTitle("분석")
             .navigationBarTitleDisplayMode(.inline)
-            .task(id: symbol) {
-                extra = await DeskService.fetchExtra(symbol: symbol)
-                if let fetched = try? await DeskService.fetchFlow(symbol: symbol) { flow = fetched }
-            }
-            .refreshable {
-                extra = await DeskService.fetchExtra(symbol: symbol)
-                if let fetched = try? await DeskService.fetchFlow(symbol: symbol) { flow = fetched }
+            .task(id: symbol) { await loadAnalysis() }
+            .refreshable { await loadAnalysis() }
+        }
+    }
+}
+
+extension AnalysisTab {
+    func loadAnalysis() async {
+        extra = await DeskService.fetchExtra(symbol: symbol)
+        if let fetched = try? await DeskService.fetchFlow(symbol: symbol) { flow = fetched }
+        taker = await DeskService.fetchTakerVolumes(symbol: symbol)
+        liquidations = await DeskService.fetchLiquidations(symbol: symbol)
+        volumes24h = await DeskService.fetchVolumes24h()
+        for coin in coins {
+            if let candles = try? await DeskService.fetchCandles(symbol: coin.symbol, bar: "15m") {
+                scores[coin.symbol] = DeskService.smc(candles: candles)
             }
         }
     }
@@ -1889,9 +2271,14 @@ struct NewsTab: View {
     @State private var filter: String = "전체"
 
     private var filtered: [NewsItem] {
-        filter == "전체" ? items : items.filter { $0.source == filter }
+        filter == "전체" ? items : items.filter { $0.category == filter }
     }
     private var badCount: Int { items.filter { $0.sentiment < 0 }.count }
+    private var goodCount: Int { items.filter { $0.sentiment > 0 }.count }
+    private var sentimentScore: Double {
+        guard !items.isEmpty else { return 0 }
+        return Double(items.map { $0.sentiment }.reduce(0, +)) / Double(items.count) * 10
+    }
 
     var body: some View {
         NavigationStack {
@@ -1901,12 +2288,12 @@ struct NewsTab: View {
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text("뉴스 · 이슈 게이트").font(.headline).foregroundColor(.white)
-                        Text(badCount >= 5
-                             ? "부정 이슈 \(badCount)건 감지 · 진입 주의"
-                             : "차단 수준 이슈 없음 · 부정 \(badCount)건")
-                            .font(.subheadline)
-                            .foregroundColor(badCount >= 5 ? .red : teal)
-                        Text("코인니스 + 전세계 크립토 뉴스(Cointelegraph·Decrypt·The Block) 실시간 수집")
+                        Text("감정점수 \(String(format: "%+.1f", sentimentScore)) · 긍정 \(goodCount)건 · 부정 \(badCount)건 · 전체 \(items.count)건")
+                            .font(.subheadline.bold())
+                            .foregroundColor(sentimentScore < -2 ? .red : (sentimentScore > 2 ? .green : teal))
+                        Text("뉴스는 진입을 차단하지 않고 다니엘 판단에만 반영돼.")
+                            .font(.caption).foregroundColor(.gray)
+                        Text("코인니스 + 글로벌 크립토(Cointelegraph·Decrypt·The Block) + 매크로(CNBC·Bloomberg·연준) 실시간 수집")
                             .font(.caption).foregroundColor(.gray)
                     }
                     .padding(14)
@@ -1915,7 +2302,7 @@ struct NewsTab: View {
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 8) {
-                            ForEach(["전체", "코인니스", "Cointelegraph", "Decrypt", "The Block"], id: \.self) { source in
+                            ForEach(["전체", "코인니스", "글로벌", "매크로"], id: \.self) { source in
                                 Button { filter = source } label: {
                                     Text(source)
                                         .font(.caption.bold())
@@ -1933,7 +2320,7 @@ struct NewsTab: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 30)
                     } else if filtered.isEmpty {
-                        Text("뉴스를 못 가져왔어. 당겨서 새로고침해줘.")
+                        Text("\(filter) 뉴스 데이터 없음 · 당겨서 새로고침해줘.")
                             .font(.subheadline).foregroundColor(.gray)
                     } else {
                         ForEach(filtered) { item in
@@ -1958,10 +2345,13 @@ struct NewsTab: View {
                     .font(.caption2.bold()).foregroundColor(teal)
                     .padding(.horizontal, 6).padding(.vertical, 2)
                     .background(teal.opacity(0.15)).cornerRadius(5)
+                Text(item.category).font(.caption2).foregroundColor(.gray)
                 if item.sentiment < 0 {
                     Text("부정").font(.caption2.bold()).foregroundColor(.red)
                 } else if item.sentiment > 0 {
                     Text("긍정").font(.caption2.bold()).foregroundColor(.green)
+                } else {
+                    Text("중립").font(.caption2).foregroundColor(.gray)
                 }
                 Spacer()
                 if !item.date.isEmpty {
@@ -1985,5 +2375,96 @@ struct NewsTab: View {
         let fetched = await NewsService.fetchAll()
         if !fetched.isEmpty { items = fetched }
         loading = false
+    }
+}
+
+// MARK: - 설정 탭
+
+struct SettingsTab: View {
+    var signalText: String
+    var lastEval: Date?
+    var account: AccountState = AccountState()
+    @AppStorage("alertsEnabled") private var alertsEnabled: Bool = true
+    @AppStorage("signalAlerts") private var signalAlerts: Bool = true
+    @AppStorage("whaleAlerts") private var whaleAlerts: Bool = true
+    @AppStorage("priceAlerts") private var priceAlerts: Bool = true
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    DeskHeader(signalText: signalText, lastEval: lastEval, account: account)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            AnimatedAvatar(size: 52)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Daniel").font(.title3.bold()).foregroundColor(.white)
+                                Text("SMC 모의 자동매매 · 가상 머니 전용").font(.caption).foregroundColor(.gray)
+                            }
+                        }
+                        Text("앱이 메인이야. 차트·포지션·달력·신호·분석·뉴스·다니엘·설정 전부 앱에서 실시간으로 봐.")
+                            .font(.subheadline).foregroundColor(.gray)
+                    }
+                    .padding(14)
+                    .background(Color.white.opacity(0.05))
+                    .cornerRadius(14)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("매매 규칙").font(.headline).foregroundColor(.white)
+                        ruleRow("대상", "메이저 16개 · 전 시간봉 1분~월봉")
+                        ruleRow("레버리지", "BTC·ETH 25배 · SOL·XRP 20배 · 나머지 15배")
+                        ruleRow("진입", "풀 시드 전액 · 점수 9점 이상 · 상위 방향 일치 · 다니엘 최종 승인")
+                        ruleRow("손절", "포지션 ROE -5% (레버리지 기준, 수수료 포함)")
+                        ruleRow("익절", "상한 없음 · +1R부터 본전/추적 손절")
+                        ruleRow("복리", "자산이 늘고 줄면 다음 거래 수량 자동 재계산")
+                        ruleRow("지표", "BOS·CHoCH·FVG·iFVG·OB·EQH/EQL·유동성 스윕·청산맵·고래·거래량·RSI·뉴스 전부")
+                        ruleRow("평가", "서버에서 매분 평가 · 앱을 닫아도 24시간 실행")
+                    }
+                    .padding(14)
+                    .background(Color.white.opacity(0.05))
+                    .cornerRadius(14)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("알림").font(.headline).foregroundColor(.white)
+                        Toggle("알림 전체", isOn: $alertsEnabled)
+                        Toggle("신호·다니엘 판단 알림", isOn: $signalAlerts).disabled(!alertsEnabled)
+                        Toggle("고래 큰 체결 알림", isOn: $whaleAlerts).disabled(!alertsEnabled)
+                        Toggle("가격 급변 알림", isOn: $priceAlerts).disabled(!alertsEnabled)
+                        Button("알림 권한 요청") { NotifyService.requestPermission() }
+                            .font(.caption.bold()).foregroundColor(teal)
+                    }
+                    .padding(14)
+                    .background(Color.white.opacity(0.05))
+                    .cornerRadius(14)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("데이터 출처").font(.headline).foregroundColor(.white)
+                        ruleRow("시세·차트·고래·청산", "OKX 공개 API (바이비트 지역 차단으로 대체)")
+                        ruleRow("뉴스", "코인니스 · Cointelegraph · Decrypt · The Block · CNBC · Bloomberg · 연준")
+                        ruleRow("계좌·포지션", account.synced ? "실시간 연동 중" : "연동 데이터 없음")
+                        ruleRow("주문", "실주문 없음 · 가상 머니 테스트 전용")
+                    }
+                    .padding(14)
+                    .background(Color.white.opacity(0.05))
+                    .cornerRadius(14)
+
+                    Text("Daniel 버전 1.1 · 통계 우위는 아직 검증 중이야. 수익 보장이 아니야.")
+                        .font(.caption2).foregroundColor(.gray)
+                }
+                .padding(14)
+            }
+            .background(Color.black)
+            .navigationTitle("설정")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+
+    private func ruleRow(_ title: String, _ value: String) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Text(title).font(.caption.bold()).foregroundColor(teal).frame(width: 64, alignment: .leading)
+            Text(value).font(.caption).foregroundColor(.white)
+            Spacer()
+        }
     }
 }
