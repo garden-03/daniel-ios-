@@ -608,10 +608,50 @@ func fmtSignedMoney(_ value: Double) -> String {
     return String(format: "%+.2f$", value)
 }
 
+// MARK: - 시드 · 레버리지 설정 (앱 로컬 저장)
+//
+// 설정 탭에서 바꾼 값은 UserDefaults(@AppStorage)에 저장되고,
+// 레버리지 라벨·명목금액·초기 시드/누적수익률 계산이 이 값을 읽는다.
+// 서버 엔진 반영은 웹 쪽에서 별도로 처리한다.
+enum TradingSettings {
+    static let seedKey = "seedAmountUSD"
+    static let defaultSeed: Double = 1_400_000
+
+    static func leverageKey(for symbol: String) -> String { "leverage\(symbol)" }
+
+    static func defaultLeverage(for symbol: String) -> Int {
+        if symbol == "BTC" || symbol == "ETH" { return 25 }
+        if symbol == "SOL" || symbol == "XRP" { return 20 }
+        return 15
+    }
+
+    // 바이비트 최대 레버리지 구간 (BTC·ETH 150배, SOL·XRP 100배)
+    static func maxLeverage(for symbol: String) -> Int {
+        if symbol == "BTC" || symbol == "ETH" { return 150 }
+        if symbol == "SOL" || symbol == "XRP" { return 100 }
+        return 75
+    }
+
+    // 사용자가 설정에서 직접 저장한 시드가 있는지
+    static var hasStoredSeed: Bool {
+        UserDefaults.standard.object(forKey: seedKey) != nil
+    }
+
+    static var seed: Double {
+        let stored = UserDefaults.standard.double(forKey: seedKey)
+        return stored > 0 ? stored : defaultSeed
+    }
+
+    static func leverage(for symbol: String) -> Int {
+        let stored = UserDefaults.standard.integer(forKey: leverageKey(for: symbol))
+        guard stored > 0 else { return defaultLeverage(for: symbol) }
+        return min(max(stored, 1), maxLeverage(for: symbol))
+    }
+
+}
+
 func leverage(for symbol: String) -> Int {
-    if symbol == "BTC" || symbol == "ETH" { return 25 }
-    if symbol == "SOL" || symbol == "XRP" { return 20 }
-    return 15
+    TradingSettings.leverage(for: symbol)
 }
 
 let teal = Color(red: 0.1, green: 0.85, blue: 0.75)
@@ -632,8 +672,8 @@ struct FillRow: Identifiable {
 }
 
 struct AccountState {
-    var equity: Double = 1400000
-    var available: Double = 1400000
+    var equity: Double = TradingSettings.seed
+    var available: Double = TradingSettings.seed
     var usedMargin: Double = 0
     var unrealizedPnl: Double = 0
     var realizedPnl: Double = 0
@@ -659,8 +699,8 @@ struct AccountState {
     var posNotional: Double = 0
     var posRoe: Double = 0
     var posOpenedAt: String = ""
-    var initialEquity: Double = 1400000
-    var peakEquity: Double = 1400000
+    var initialEquity: Double = TradingSettings.seed
+    var peakEquity: Double = TradingSettings.seed
     var cumulativeReturnPct: Double = 0
     var dailyPnlValue: Double = 0
     var closedCount: Int = 0
@@ -668,7 +708,7 @@ struct AccountState {
     var currentDrawdownPct: Double = 0
     var maxDrawdownPct: Double = 0
     var fundingPnl: Double = 0
-    var nextEntryMargin: Double = 1400000
+    var nextEntryMargin: Double = TradingSettings.seed
     var serverNow: Double = 0
     var cashBalance: Double = 0
     var reservedMargin: Double = 0
@@ -776,15 +816,22 @@ enum AccountService {
         var root = dict(obj)
         if let inner = firstDict(root, ["paper", "account", "data", "state"]) { root.merge(inner) { _, new in new } }
         var st = AccountState()
-        st.equity = num(root, ["equity", "totalEquity", "balance", "cashBalance"]) ?? 1400000
+        st.equity = num(root, ["equity", "totalEquity", "balance", "cashBalance"]) ?? TradingSettings.seed
         st.available = num(root, ["availableBalance", "available", "freeBalance", "cashBalance"]) ?? st.equity
         st.usedMargin = num(root, ["usedMargin", "marginUsed", "reservedMargin"]) ?? 0
         st.unrealizedPnl = num(root, ["unrealizedPnl", "unrealisedPnl", "upnl"]) ?? 0
         st.realizedPnl = num(root, ["realizedPnl", "realisedPnl", "pnl"]) ?? 0
         st.fees = num(root, ["feesPaid", "fees", "totalFees", "fee"]) ?? 0
-        st.initialEquity = num(root, ["initialEquity"]) ?? 1400000
+        // 설정에서 시드를 직접 저장했으면 초기 시드·누적수익률은 그 값 기준으로 다시 계산한다.
+        // 저장한 적 없으면 서버가 보낸 초기 자산을 그대로 쓴다.
+        if TradingSettings.hasStoredSeed {
+            st.initialEquity = TradingSettings.seed
+            st.cumulativeReturnPct = st.initialEquity > 0 ? (st.equity / st.initialEquity - 1) * 100 : 0
+        } else {
+            st.initialEquity = num(root, ["initialEquity"]) ?? TradingSettings.seed
+            st.cumulativeReturnPct = num(root, ["cumulativeReturnPct"]) ?? (st.initialEquity > 0 ? (st.equity / st.initialEquity - 1) * 100 : 0)
+        }
         st.peakEquity = num(root, ["peakEquity"]) ?? max(st.equity, st.initialEquity)
-        st.cumulativeReturnPct = num(root, ["cumulativeReturnPct"]) ?? (st.initialEquity > 0 ? (st.equity / st.initialEquity - 1) * 100 : 0)
         if let d = root["dailyPnl"] as? NSNumber { st.dailyPnlValue = d.doubleValue }
         st.closedCount = Int(num(root, ["closedCount"]) ?? 0)
         st.winRatePct = num(root, ["winRatePct"])
@@ -1119,6 +1166,7 @@ struct ContentView: View {
     @State private var chartBar: String = "1m"
     @State private var chatMessages: [ChatMessage] = []
     @StateObject private var live = LiveTickerService()
+    @AppStorage(TradingSettings.seedKey) private var seedAmountUSD: Double = TradingSettings.defaultSeed
 
     // 웹소켓 실시간 가격이 있으면 REST 가격 위에 덮어쓴다
     private var displayCoins: [CoinPrice] {
@@ -1130,7 +1178,16 @@ struct ContentView: View {
     }
     // 포지션 코인의 실시간 가격으로 PnL·자산을 즉시 다시 계산한 계좌
     private var displayAccount: AccountState {
-        account.applyingLivePrice(account.positionSymbol.flatMap { live.prices[$0]?.price })
+        var base = account
+        // 서버 연동 전에는 설정 시드가 곧 자산이다. 시드를 바꾸면 바로 반영된다.
+        if !base.synced {
+            base.equity = seedAmountUSD
+            base.available = seedAmountUSD
+            base.initialEquity = seedAmountUSD
+            base.peakEquity = max(base.peakEquity, seedAmountUSD)
+            base.nextEntryMargin = seedAmountUSD
+        }
+        return base.applyingLivePrice(base.positionSymbol.flatMap { live.prices[$0]?.price })
     }
 
     private func tabButton(_ index: Int, _ title: String, _ icon: String) -> some View {
@@ -2032,7 +2089,7 @@ struct PositionTab: View {
                     account.realizedPnl >= 0 ? .green : .red)
             webCell("누적 수수료", fmtMoney(account.fees), "편도 0.055% 가정", .white)
             webCell("다음 진입 증거금", fmtMoneyFull(account.nextEntryMargin),
-                    "가용 자산 전부(100%) · × 레버리지 명목금액 · 손절 ROE -5%", .yellow)
+                    "전액 진입 · 명목 BTC \(fmtMoney(account.nextEntryMargin * Double(leverage(for: "BTC")))) · SOL \(fmtMoney(account.nextEntryMargin * Double(leverage(for: "SOL")))) · 손절 ROE -5%", .yellow)
             webCell("일일 PnL", fmtSignedMoney(account.dailyPnlValue), "오늘 자정 자산 대비",
                     account.dailyPnlValue >= 0 ? .green : .red)
             webCell("누적 수익률", String(format: "%+.2f%%", account.cumulativeReturnPct),
@@ -2805,6 +2862,15 @@ struct SettingsTab: View {
     var signalText: String
     var lastEval: Date?
     var account: AccountState = AccountState()
+    @AppStorage(TradingSettings.seedKey) private var seedAmountUSD: Double = TradingSettings.defaultSeed
+    @AppStorage("leverageBTC") private var leverageBTC: Int = 25
+    @AppStorage("leverageETH") private var leverageETH: Int = 25
+    @AppStorage("leverageSOL") private var leverageSOL: Int = 20
+    @AppStorage("leverageXRP") private var leverageXRP: Int = 20
+    @State private var seedText: String = ""
+    @State private var seedError: String = ""
+    @State private var savedMessage: String = ""
+    @FocusState private var seedFocused: Bool
     @AppStorage("alertsEnabled") private var alertsEnabled: Bool = true
     @AppStorage("signalAlerts") private var signalAlerts: Bool = true
     @AppStorage("whaleAlerts") private var whaleAlerts: Bool = true
@@ -2831,10 +2897,13 @@ struct SettingsTab: View {
                     .background(Color.white.opacity(0.05))
                     .cornerRadius(14)
 
+                    seedLeverageCard
+
                     VStack(alignment: .leading, spacing: 8) {
                         Text("매매 규칙").font(.headline).foregroundColor(.white)
                         ruleRow("대상", "대장 4개 BTC·ETH·SOL·XRP · 전 시간봉 1분~월봉")
-                        ruleRow("레버리지", "BTC·ETH 25배 · SOL·XRP 20배")
+                        ruleRow("시드", "\(fmtMoneyFull(seedAmountUSD)) · 풀 시드 전액 증거금")
+                        ruleRow("레버리지", "BTC \(leverageBTC)배 · ETH \(leverageETH)배 · SOL \(leverageSOL)배 · XRP \(leverageXRP)배")
                         ruleRow("진입", "풀 시드 전액 · 점수 11점 이상 · 신호 자동 진입")
                         ruleRow("손절", "포지션 ROE -5% (레버리지 기준, 수수료 포함)")
                         ruleRow("익절", "상한 없음 · +1R부터 본전/추적 손절")
@@ -2878,7 +2947,120 @@ struct SettingsTab: View {
             .background(Color.black)
             .navigationTitle("설정")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear { if seedText.isEmpty { seedText = Self.seedInputText(seedAmountUSD) } }
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("시드 저장") { saveSeed() }
+                        .font(.caption.bold()).foregroundColor(teal)
+                }
+            }
         }
+    }
+
+    // MARK: 시드 · 레버리지 설정 카드
+
+    private var seedLeverageCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("시드 · 레버리지").font(.headline).foregroundColor(.white)
+                Spacer()
+                Button("기본값으로") { resetTradingSettings() }
+                    .font(.caption.bold()).foregroundColor(teal)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("시드 금액 (USD)").font(.caption.bold()).foregroundColor(teal)
+                HStack(spacing: 8) {
+                    Text("$").font(.headline).foregroundColor(.gray)
+                    TextField("1400000", text: $seedText)
+                        .keyboardType(.decimalPad)
+                        .focused($seedFocused)
+                        .font(.title3.bold()).foregroundColor(.white).monospacedDigit()
+                        .padding(.horizontal, 10).padding(.vertical, 9)
+                        .background(Color.white.opacity(0.08))
+                        .cornerRadius(9)
+                    Button("저장") { saveSeed() }
+                        .font(.subheadline.bold()).foregroundColor(.black)
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .background(teal)
+                        .cornerRadius(9)
+                }
+                if !seedError.isEmpty {
+                    Text(seedError).font(.caption).foregroundColor(.red)
+                } else {
+                    Text("현재 시드 \(fmtMoneyFull(seedAmountUSD)) · 1회 손절 -5% = -\(fmtMoneyFull(seedAmountUSD * 0.05)) · +1R = +\(fmtMoneyFull(seedAmountUSD * 0.05))")
+                        .font(.caption).foregroundColor(.gray)
+                }
+            }
+
+            Divider().background(Color.gray.opacity(0.3))
+
+            leverageRow(symbol: "BTC", value: $leverageBTC)
+            leverageRow(symbol: "ETH", value: $leverageETH)
+            leverageRow(symbol: "SOL", value: $leverageSOL)
+            leverageRow(symbol: "XRP", value: $leverageXRP)
+
+            if !savedMessage.isEmpty {
+                Text(savedMessage).font(.caption.bold()).foregroundColor(teal)
+            }
+            Text("바꾼 값은 앱에 저장되고 차트·신호·분석의 레버리지 표시와 명목금액·초기 시드 계산에 바로 반영돼.")
+                .font(.caption2).foregroundColor(.gray)
+        }
+        .padding(14)
+        .background(Color.white.opacity(0.05))
+        .cornerRadius(14)
+    }
+
+    private func leverageRow(symbol: String, value: Binding<Int>) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(symbol).font(.subheadline.bold()).foregroundColor(.white)
+                Text("명목 \(fmtMoney(seedAmountUSD * Double(value.wrappedValue))) · 최대 \(TradingSettings.maxLeverage(for: symbol))배")
+                    .font(.caption2).foregroundColor(.gray).monospacedDigit()
+            }
+            Spacer()
+            Text("\(value.wrappedValue)배")
+                .font(.headline.bold()).foregroundColor(teal).monospacedDigit()
+                .frame(width: 58, alignment: .trailing)
+            Stepper("", value: value, in: 1...TradingSettings.maxLeverage(for: symbol))
+                .labelsHidden()
+                .onChange(of: value.wrappedValue) { newValue in
+                    savedMessage = "\(symbol) 레버리지 \(newValue)배 저장됨 · 명목 \(fmtMoney(seedAmountUSD * Double(newValue)))"
+                }
+        }
+    }
+
+    private func saveSeed() {
+        let cleaned = seedText
+            .replacingOccurrences(of: ",", with: "")
+            .replacingOccurrences(of: "$", with: "")
+            .replacingOccurrences(of: " ", with: "")
+        guard let value = Double(cleaned), value > 0, value <= 1_000_000_000_000 else {
+            seedError = "시드는 0보다 큰 숫자로 입력해줘. 예: 1400000"
+            return
+        }
+        seedError = ""
+        seedAmountUSD = value
+        seedText = Self.seedInputText(value)
+        seedFocused = false
+        savedMessage = "시드 \(fmtMoneyFull(value)) 저장됨 · 손절 -5% = -\(fmtMoneyFull(value * 0.05))"
+    }
+
+    private func resetTradingSettings() {
+        seedAmountUSD = TradingSettings.defaultSeed
+        leverageBTC = TradingSettings.defaultLeverage(for: "BTC")
+        leverageETH = TradingSettings.defaultLeverage(for: "ETH")
+        leverageSOL = TradingSettings.defaultLeverage(for: "SOL")
+        leverageXRP = TradingSettings.defaultLeverage(for: "XRP")
+        seedText = Self.seedInputText(TradingSettings.defaultSeed)
+        seedError = ""
+        savedMessage = "기본값으로 저장됨 · 시드 \(fmtMoneyFull(TradingSettings.defaultSeed)) · BTC·ETH 25배 · SOL·XRP 20배"
+    }
+
+    private static func seedInputText(_ value: Double) -> String {
+        if value == value.rounded() { return String(Int(value)) }
+        return String(value)
     }
 
     private func ruleRow(_ title: String, _ value: String) -> some View {
