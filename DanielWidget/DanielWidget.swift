@@ -283,7 +283,6 @@ struct DanielWidgetView: View {
         }
         .padding(family == .systemSmall ? 12 : 14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .background(Color.black)
     }
 }
 
@@ -295,10 +294,21 @@ struct DanielWidget: Widget {
     var body: some WidgetConfiguration {
         StaticConfiguration(kind: kind, provider: Provider()) { entry in
             DanielWidgetView(entry: entry)
+                .modifier(WidgetBackground())
         }
         .configurationDisplayName("Daniel 포지션")
         .description("실시간 포지션·현재가·PnL·자산")
         .supportedFamilies([.systemSmall, .systemMedium])
+    }
+}
+
+struct WidgetBackground: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 17.0, *) {
+            content.containerBackground(for: .widget) { Color.black }
+        } else {
+            content.background(Color.black)
+        }
     }
 }
 
