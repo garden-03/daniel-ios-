@@ -8,7 +8,11 @@ targets:
     type: application
     platform: iOS
     sources:
-      - DanielTradingDesk
+      - path: DanielTradingDesk
+        excludes:
+          - daniel.mp4
+    resources:
+      - DanielTradingDesk/daniel.mp4
     dependencies:
       - target: DanielWidget
         embed: true
