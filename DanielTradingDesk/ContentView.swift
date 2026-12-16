@@ -8,10 +8,12 @@ import WidgetKit
 
 struct AnimatedAvatar: View {
     var size: CGFloat = 40
+    // 번들 조회는 한 번만 한다 (가격 틱마다 다시 찾지 않는다)
+    private static let hasVideo = Bundle.main.url(forResource: "daniel", withExtension: "mp4") != nil
 
     var body: some View {
         Group {
-            if Bundle.main.url(forResource: "daniel", withExtension: "mp4") != nil {
+            if Self.hasVideo {
                 LoopingVideoView()
             } else {
                 Image("Avatar").resizable().scaledToFit()
@@ -23,10 +25,40 @@ struct AnimatedAvatar: View {
     }
 }
 
+// 아바타 영상은 앱 전체에서 플레이어 1개만 공유한다.
+// 화면 곳곳(헤더·코멘트·채팅 말풍선)에 아바타가 있어도 디코딩은 한 번만 일어나고,
+// 각 뷰는 같은 플레이어를 가리키는 레이어만 얹는다.
+@MainActor
+private final class AvatarPlayerStore {
+    static let shared = AvatarPlayerStore()
+    let player: AVQueuePlayer?
+    private let looper: AVPlayerLooper?
+
+    private init() {
+        guard let url = Bundle.main.url(forResource: "daniel", withExtension: "mp4") else {
+            player = nil
+            looper = nil
+            return
+        }
+        let item = AVPlayerItem(url: url)
+        let queuePlayer = AVQueuePlayer(playerItem: item)
+        queuePlayer.isMuted = true
+        queuePlayer.volume = 0
+        queuePlayer.actionAtItemEnd = .none
+        looper = AVPlayerLooper(player: queuePlayer, templateItem: item)
+        player = queuePlayer
+        queuePlayer.play()
+    }
+
+    func ensurePlaying() {
+        if let player, player.timeControlStatus != .playing {
+            player.play()
+        }
+    }
+}
+
 private struct LoopingVideoView: UIViewRepresentable {
     final class Coordinator {
-        var player: AVQueuePlayer?
-        var looper: AVPlayerLooper?
         var layer: AVPlayerLayer?
     }
 
@@ -44,36 +76,27 @@ private struct LoopingVideoView: UIViewRepresentable {
         let view = PlayerView()
         view.backgroundColor = .black
         view.clipsToBounds = true
-        guard let url = Bundle.main.url(forResource: "daniel", withExtension: "mp4") else { return view }
-        let item = AVPlayerItem(url: url)
-        let player = AVQueuePlayer(playerItem: item)
-        player.isMuted = true
-        player.volume = 0
-        player.actionAtItemEnd = .none
-        let looper = AVPlayerLooper(player: player, templateItem: item)
+        guard let player = AvatarPlayerStore.shared.player else { return view }
         let layer = AVPlayerLayer(player: player)
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = UIColor.black.cgColor
         view.playerLayer = layer
         view.layer.addSublayer(layer)
-        context.coordinator.player = player
-        context.coordinator.looper = looper
         context.coordinator.layer = layer
-        player.play()
+        AvatarPlayerStore.shared.ensurePlaying()
         return view
     }
 
     func updateUIView(_ uiView: UIView, context: Context) {
-        context.coordinator.layer?.frame = uiView.bounds
-        if context.coordinator.player?.timeControlStatus != .playing {
-            context.coordinator.player?.play()
+        // 공유 플레이어는 건드리지 않는다. 레이어 크기만 맞춘다.
+        if context.coordinator.layer?.frame != uiView.bounds {
+            context.coordinator.layer?.frame = uiView.bounds
         }
     }
 
     static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
-        coordinator.player?.pause()
-        coordinator.looper = nil
-        coordinator.player = nil
+        // 공유 플레이어는 계속 재생한다. 이 뷰의 레이어만 떼어낸다.
+        coordinator.layer?.removeFromSuperlayer()
         coordinator.layer = nil
     }
 }
@@ -978,10 +1001,18 @@ final class LiveTickerService: ObservableObject {
     private func flushLoop() async {
         while !Task.isCancelled {
             try? await Task.sleep(nanoseconds: 250_000_000)
-            if !pending.isEmpty {
-                for (k, v) in pending { prices[k] = v }
-                pending.removeAll()
+            guard !pending.isEmpty else { continue }
+            // 실제로 바뀐 가격만 골라 딕셔너리를 한 번에 교체한다.
+            // 키마다 대입하면 @Published가 그만큼 화면 갱신을 쏜다.
+            var next = prices
+            var changed = false
+            for (k, v) in pending {
+                if let old = next[k], old.price == v.price, old.change24hPct == v.change24hPct { continue }
+                next[k] = v
+                changed = true
             }
+            pending.removeAll()
+            if changed { prices = next }
         }
     }
 
@@ -1003,7 +1034,9 @@ final class LiveTickerService: ObservableObject {
             do {
                 while !Task.isCancelled {
                     let message = try await ws.receive()
-                    connected = true
+                    // @Published는 같은 값을 넣어도 화면 갱신을 쏜다.
+                    // 메시지마다 connected를 넣으면 초당 수십 번 전체가 다시 그려진다.
+                    if !connected { connected = true }
                     lastMessageAt = Date()
                     backoff = 1
                     switch message {
@@ -1014,7 +1047,7 @@ final class LiveTickerService: ObservableObject {
                     }
                 }
             } catch {
-                connected = false
+                if connected { connected = false }
             }
             pingTask.cancel()
             ws.cancel(with: .goingAway, reason: nil)
@@ -1074,6 +1107,9 @@ struct ContentView: View {
     @State private var tab: Int = 0
     @State private var userPickedSymbol: Bool = false
     @State private var autoSettingSymbol: Bool = false
+    // 탭을 오가도 유지해야 하는 상태는 루트에 둔다 (선택된 탭만 그리기 때문)
+    @State private var chartBar: String = "1m"
+    @State private var chatMessages: [ChatMessage] = []
     @StateObject private var live = LiveTickerService()
 
     // 웹소켓 실시간 가격이 있으면 REST 가격 위에 덮어쓴다
@@ -1103,23 +1139,26 @@ struct ContentView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            ZStack {
-                ChartTab(coins: displayCoins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: displayAccount)
-                    .opacity(tab == 0 ? 1 : 0).allowsHitTesting(tab == 0)
-                PositionTab(signalText: signalText, lastEval: lastEval, account: displayAccount)
-                    .opacity(tab == 1 ? 1 : 0).allowsHitTesting(tab == 1)
-                CalendarTab(signalText: signalText, lastEval: lastEval, account: displayAccount)
-                    .opacity(tab == 2 ? 1 : 0).allowsHitTesting(tab == 2)
-                SignalTab(coins: displayCoins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: displayAccount, onSelect: { tab = 0 })
-                    .opacity(tab == 3 ? 1 : 0).allowsHitTesting(tab == 3)
-                AnalysisTab(coins: displayCoins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: displayAccount, onSelect: { tab = 0 })
-                    .opacity(tab == 4 ? 1 : 0).allowsHitTesting(tab == 4)
-                NewsTab(signalText: signalText, lastEval: lastEval, account: displayAccount)
-                    .opacity(tab == 5 ? 1 : 0).allowsHitTesting(tab == 5)
-                DanielChatTab(signalText: signalText, lastEval: lastEval, account: displayAccount)
-                    .opacity(tab == 6 ? 1 : 0).allowsHitTesting(tab == 6)
-                SettingsTab(signalText: signalText, lastEval: lastEval, account: displayAccount)
-                    .opacity(tab == 7 ? 1 : 0).allowsHitTesting(tab == 7)
+            // 선택된 탭 하나만 그린다. 예전에는 탭 8개를 투명하게 겹쳐 둬서
+            // 실시간 가격 갱신마다 안 보이는 탭 7개까지 전부 다시 그려졌다.
+            Group {
+                if tab == 1 {
+                    PositionTab(signalText: signalText, lastEval: lastEval, account: displayAccount)
+                } else if tab == 2 {
+                    CalendarTab(signalText: signalText, lastEval: lastEval, account: displayAccount)
+                } else if tab == 3 {
+                    SignalTab(coins: displayCoins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: displayAccount, onSelect: { tab = 0 })
+                } else if tab == 4 {
+                    AnalysisTab(coins: displayCoins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: displayAccount, onSelect: { tab = 0 })
+                } else if tab == 5 {
+                    NewsTab(signalText: signalText, lastEval: lastEval, account: displayAccount)
+                } else if tab == 6 {
+                    DanielChatTab(signalText: signalText, lastEval: lastEval, account: displayAccount, messages: $chatMessages)
+                } else if tab == 7 {
+                    SettingsTab(signalText: signalText, lastEval: lastEval, account: displayAccount)
+                } else {
+                    ChartTab(coins: displayCoins, symbol: $symbol, bar: $chartBar, signalText: signalText, lastEval: lastEval, account: displayAccount)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             HStack(spacing: 0) {
@@ -1159,9 +1198,13 @@ struct ContentView: View {
                     if let latest = fetchedAccount.decisions.first, latest != account.decisions.first, account.synced {
                         NotifyService.send(title: "다니엘 판단", body: latest, id: "decision-\(stableHash(latest))", categoryKey: "signalAlerts")
                     }
-                    let changed = fetchedAccount.serverNow != account.serverNow
-                    account = fetchedAccount
-                    if changed { WidgetCenter.shared.reloadAllTimelines() }
+                    // 서버 숫자가 그대로면 대입하지 않는다. 같은 값을 넣어도
+                    // @State가 화면 전체를 다시 그리기 때문이다. (체결 시 serverNow가 바뀐다)
+                    let changed = fetchedAccount.serverNow != account.serverNow || !account.synced
+                    if changed {
+                        account = fetchedAccount
+                        WidgetCenter.shared.reloadAllTimelines()
+                    }
                     if !userPickedSymbol, let posSym = fetchedAccount.positionSymbol, posSym != symbol {
                         autoSettingSymbol = true
                         symbol = posSym
@@ -1288,14 +1331,15 @@ struct DeskHeader: View {
 struct ChartTab: View {
     let coins: [CoinPrice]
     @Binding var symbol: String
+    @Binding var bar: String
     var signalText: String
     var lastEval: Date?
     var account: AccountState = AccountState()
-    @State private var bar: String = "1m"
     @State private var candles: [Candle] = []
     @State private var flow = TradeFlow()
     @State private var extra = MarketExtra()
     @State private var smc = SMCResult()
+    @State private var rsiValues: [Double] = []
     @State private var preset: Int = 1
     @State private var showSMC = true
     @State private var showEMA = true
@@ -1391,18 +1435,18 @@ struct ChartTab: View {
                     Text("고래 버블·고래 평단·전체/개미 VWAP·청산맵 밴드·SMC 구간·BOS/CHoCH·유동성 스윕·EQH/EQL·EMA50·거래량·RSI 패널")
                         .font(.caption2).foregroundColor(.gray)
 
-                    TimelineView(.periodic(from: .now, by: 1)) { _ in
-                        CandleChartView(candles: candles, smc: smc, flow: flow, extra: extra, account: account, symbol: symbol, barSeconds: barSeconds,
-                                        showSMC: showSMC, showEMA: showEMA, showWhale: showWhale,
-                                        showBubbles: showBubbles, showWhaleAvg: showWhaleAvg, showVWAP: showVWAP,
-                                        showLiqMap: showLiqMap, showBOS: showBOS, showVolume: showVolume)
-                    }
+                    // 실시간 가격 갱신(0.25초)이 이미 차트를 다시 그리므로
+                    // 1초 TimelineView로 또 강제 갱신하지 않는다.
+                    CandleChartView(candles: candles, smc: smc, flow: flow, extra: extra, account: account, symbol: symbol, barSeconds: barSeconds,
+                                    showSMC: showSMC, showEMA: showEMA, showWhale: showWhale,
+                                    showBubbles: showBubbles, showWhaleAvg: showWhaleAvg, showVWAP: showVWAP,
+                                    showLiqMap: showLiqMap, showBOS: showBOS, showVolume: showVolume)
                         .frame(height: 340)
                         .background(Color.white.opacity(0.03))
                         .cornerRadius(12)
 
                     if showRSI {
-                        RSIPanelView(values: DeskService.rsi(candles: candles))
+                        RSIPanelView(values: rsiValues)
                             .frame(height: 90)
                             .background(Color.white.opacity(0.03))
                             .cornerRadius(12)
@@ -1582,6 +1626,8 @@ struct ChartTab: View {
         if let fetched = try? await DeskService.fetchCandles(symbol: symbol, bar: bar) {
             candles = fetched
             smc = DeskService.smc(candles: fetched)
+            // RSI는 캔들을 새로 받을 때(10초)만 계산한다. 가격 틱마다 다시 계산하지 않는다.
+            rsiValues = DeskService.rsi(candles: fetched)
             let best = max(smc.scoreLong, smc.scoreShort)
             if best >= 9 {
                 let dir = smc.scoreLong >= smc.scoreShort ? "롱" : "숏"
@@ -2284,8 +2330,8 @@ struct DanielChatTab: View {
     var signalText: String
     var lastEval: Date?
     var account: AccountState = AccountState()
+    @Binding var messages: [ChatMessage]
     @State private var input: String = ""
-    @State private var messages: [ChatMessage] = []
 
     var body: some View {
         NavigationStack {
