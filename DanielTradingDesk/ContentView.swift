@@ -582,7 +582,7 @@ enum AccountService {
                 st.posStop = num(pos, ["stopPrice", "stopLossPrice", "stop", "trailingStopPrice"]) ?? 0
                 st.posNotional = num(pos, ["notional", "notionalAmount", "positionValue"]) ?? (st.posQty * st.posAvg)
                 st.posRoe = num(pos, ["roePct", "netRoePct", "roe"]) ?? (st.posMargin > 0 ? st.unrealizedPnl / st.posMargin * 100 : 0)
-                st.posOpenedAt = str(pos, ["openedAt", "entryTime", "createdAt", "holdingTime"]) ?? 
+                st.posOpenedAt = str(pos, ["openedAt", "entryTime", "createdAt", "holdingTime"]) ?? ""
             }
         }
         let fillRows = array(root, ["fills", "fillHistory", "trades", "history"])
