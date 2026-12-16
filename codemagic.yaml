@@ -10,6 +10,7 @@ workflows:
         script: |
           cat assets-base64/icon-1024.png.b64.part* | base64 -D -o DanielTradingDesk/Assets.xcassets/AppIcon.appiconset/icon-1024.png
           cat assets-base64/avatar.jpg.b64.part* | base64 -D -o DanielTradingDesk/Assets.xcassets/Avatar.imageset/avatar.jpg
+          cat assets-base64/daniel.mp4.b64.part* | base64 -D -o DanielTradingDesk/daniel.mp4
       - name: Install XcodeGen
         script: brew install xcodegen
       - name: Generate Xcode project
