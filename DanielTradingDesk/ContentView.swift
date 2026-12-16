@@ -595,6 +595,14 @@ func fmtMoney(_ value: Double) -> String {
     return String(format: "$%.2f", value)
 }
 
+func fmtMoneyFull(_ value: Double) -> String {
+    let f = NumberFormatter()
+    f.numberStyle = .decimal
+    f.minimumFractionDigits = 2
+    f.maximumFractionDigits = 2
+    return "$" + (f.string(from: NSNumber(value: value)) ?? String(format: "%.2f", value))
+}
+
 func fmtSignedMoney(_ value: Double) -> String {
     if abs(value) >= 1000 { return (value >= 0 ? "+" : "") + fmtMoney(value) }
     return String(format: "%+.2f$", value)
@@ -624,8 +632,8 @@ struct FillRow: Identifiable {
 }
 
 struct AccountState {
-    var equity: Double = 100
-    var available: Double = 100
+    var equity: Double = 1400000
+    var available: Double = 1400000
     var usedMargin: Double = 0
     var unrealizedPnl: Double = 0
     var realizedPnl: Double = 0
@@ -651,8 +659,8 @@ struct AccountState {
     var posNotional: Double = 0
     var posRoe: Double = 0
     var posOpenedAt: String = ""
-    var initialEquity: Double = 100
-    var peakEquity: Double = 100
+    var initialEquity: Double = 1400000
+    var peakEquity: Double = 1400000
     var cumulativeReturnPct: Double = 0
     var dailyPnlValue: Double = 0
     var closedCount: Int = 0
@@ -660,7 +668,7 @@ struct AccountState {
     var currentDrawdownPct: Double = 0
     var maxDrawdownPct: Double = 0
     var fundingPnl: Double = 0
-    var nextEntryMargin: Double = 100
+    var nextEntryMargin: Double = 1400000
     var serverNow: Double = 0
     var cashBalance: Double = 0
     var reservedMargin: Double = 0
@@ -768,13 +776,13 @@ enum AccountService {
         var root = dict(obj)
         if let inner = firstDict(root, ["paper", "account", "data", "state"]) { root.merge(inner) { _, new in new } }
         var st = AccountState()
-        st.equity = num(root, ["equity", "totalEquity", "balance", "cashBalance"]) ?? 100
+        st.equity = num(root, ["equity", "totalEquity", "balance", "cashBalance"]) ?? 1400000
         st.available = num(root, ["availableBalance", "available", "freeBalance", "cashBalance"]) ?? st.equity
         st.usedMargin = num(root, ["usedMargin", "marginUsed", "reservedMargin"]) ?? 0
         st.unrealizedPnl = num(root, ["unrealizedPnl", "unrealisedPnl", "upnl"]) ?? 0
         st.realizedPnl = num(root, ["realizedPnl", "realisedPnl", "pnl"]) ?? 0
         st.fees = num(root, ["feesPaid", "fees", "totalFees", "fee"]) ?? 0
-        st.initialEquity = num(root, ["initialEquity"]) ?? 100
+        st.initialEquity = num(root, ["initialEquity"]) ?? 1400000
         st.peakEquity = num(root, ["peakEquity"]) ?? max(st.equity, st.initialEquity)
         st.cumulativeReturnPct = num(root, ["cumulativeReturnPct"]) ?? (st.initialEquity > 0 ? (st.equity / st.initialEquity - 1) * 100 : 0)
         if let d = root["dailyPnl"] as? NSNumber { st.dailyPnlValue = d.doubleValue }
@@ -1279,18 +1287,18 @@ struct DeskHeader: View {
                     }
                 }
                 Spacer()
-                Text("모의 선물")
+                Text("선물")
                     .font(.caption2).foregroundColor(.gray)
                     .padding(.horizontal, 8).padding(.vertical, 4)
                     .overlay(Capsule().stroke(Color.gray.opacity(0.5)))
             }
             HStack(spacing: 0) {
-                accountCell(title: "자산 (USDT)", value: fmtMoney(account.equity),
+                accountCell(title: "자산 (USDT)", value: fmtMoneyFull(account.equity),
                             sub: "오늘 \(fmtSignedMoney(account.dailyPnlValue))",
                             valueColor: .white, subColor: account.dailyPnlValue >= 0 ? .green : .red)
                 Divider().frame(height: 52).background(Color.gray.opacity(0.4))
-                accountCell(title: "가용 잔고", value: fmtMoney(account.available),
-                            sub: "사용 증거금 \(fmtMoney(account.usedMargin))",
+                accountCell(title: "가용 잔고", value: fmtMoneyFull(account.available),
+                            sub: "사용 증거금 \(fmtMoneyFull(account.usedMargin))",
                             valueColor: .white, subColor: .gray)
                 Divider().frame(height: 52).background(Color.gray.opacity(0.4))
                 accountCell(title: account.hasPosition ? "미실현 PnL · \(account.positionText) \(Int(account.posLeverage))배" : "미실현 PnL",
@@ -1318,7 +1326,7 @@ struct DeskHeader: View {
     private func accountCell(title: String, value: String, sub: String, valueColor: Color = .white, subColor: Color = .gray) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title).font(.system(size: 10)).foregroundColor(.gray).lineLimit(1).minimumScaleFactor(0.7)
-            Text(value).font(.subheadline.bold()).foregroundColor(valueColor).monospacedDigit().lineLimit(1)
+            Text(value).font(.subheadline.bold()).foregroundColor(valueColor).monospacedDigit().lineLimit(1).minimumScaleFactor(0.55)
             Text(sub).font(.caption2).foregroundColor(subColor).lineLimit(1).minimumScaleFactor(0.7)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -2013,22 +2021,22 @@ struct PositionTab: View {
     // 웹 포지션 탭과 같은 계좌 그리드
     private var accountGridCard: some View {
         LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 14) {
-            webCell("자산 (Equity)", fmtMoney(account.equity), "초기 \(fmtMoney(account.initialEquity))",
+            webCell("자산 (Equity)", fmtMoneyFull(account.equity), "초기 \(fmtMoneyFull(account.initialEquity))",
                     account.equity >= account.initialEquity ? .green : .red)
-            webCell("가용 잔고", fmtMoney(account.available), "자산-사용·예약 (최소 $0)", .white)
-            webCell("사용 증거금", fmtMoney(account.usedMargin),
+            webCell("가용 잔고", fmtMoneyFull(account.available), "자산-사용·예약 (최소 $0)", .white)
+            webCell("사용 증거금", fmtMoneyFull(account.usedMargin),
                     account.hasPosition ? "\(account.positionSymbol ?? "") \(Int(account.posLeverage))배 격리" : "포지션 없음", .white)
             webCell("미실현 PnL (가격 기준)", fmtSignedMoney(account.unrealizedPnl),
                     String(format: "순ROE %+.2f%% (수수료 포함)", account.posNetRoe), pnlColor)
             webCell("실현 PnL", fmtSignedMoney(account.realizedPnl), "종료 포지션 \(account.closedCount)건",
                     account.realizedPnl >= 0 ? .green : .red)
             webCell("누적 수수료", fmtMoney(account.fees), "편도 0.055% 가정", .white)
-            webCell("다음 진입 증거금", fmtMoney(account.nextEntryMargin),
+            webCell("다음 진입 증거금", fmtMoneyFull(account.nextEntryMargin),
                     "가용 자산 전부(100%) · × 레버리지 명목금액 · 손절 ROE -5%", .yellow)
             webCell("일일 PnL", fmtSignedMoney(account.dailyPnlValue), "오늘 자정 자산 대비",
                     account.dailyPnlValue >= 0 ? .green : .red)
             webCell("누적 수익률", String(format: "%+.2f%%", account.cumulativeReturnPct),
-                    "최고 자산 \(fmtMoney(account.peakEquity))",
+                    "최고 자산 \(fmtMoneyFull(account.peakEquity))",
                     account.cumulativeReturnPct >= 0 ? .green : .red)
             webCell("펀딩비 누적 (추정)", fmtSignedMoney(account.fundingPnl), "양수면 받은 펀딩비",
                     account.fundingPnl >= 0 ? .green : .red)
@@ -2083,9 +2091,9 @@ struct PositionTab: View {
                     gridCell("평단가", AccountService.fmtNum(account.posAvg))
                     gridCell("현재가", AccountService.fmtNum(account.posMark))
                     gridCell("청산가", account.posLiq > 0 ? AccountService.fmtNum(account.posLiq) : "-")
-                    gridCell("증거금", fmtMoney(account.posMargin))
+                    gridCell("증거금", fmtMoneyFull(account.posMargin))
                     gridCell("손절가", account.posStop > 0 ? AccountService.fmtNum(account.posStop) : "-")
-                    gridCell("명목금액", fmtMoney(account.posNotional))
+                    gridCell("명목금액", fmtMoneyFull(account.posNotional))
                     gridCell("보유시간", holdingText)
                     gridCell("본전가", account.posBreakeven > 0 ? AccountService.fmtNum(account.posBreakeven) : "-")
                     gridCell("+1R 추적 시작", account.posActivation > 0 ? AccountService.fmtNum(account.posActivation) : "-")
@@ -2813,7 +2821,7 @@ struct SettingsTab: View {
                             AnimatedAvatar(size: 52)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Daniel").font(.title3.bold()).foregroundColor(.white)
-                                Text("SMC 모의 자동매매 · 가상 머니 전용").font(.caption).foregroundColor(.gray)
+                                Text("SMC 자동매매").font(.caption).foregroundColor(.gray)
                             }
                         }
                         Text("앱이 메인이야. 차트·포지션·달력·신호·분석·뉴스·다니엘·설정 전부 앱에서 실시간으로 봐.")
@@ -2825,9 +2833,9 @@ struct SettingsTab: View {
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("매매 규칙").font(.headline).foregroundColor(.white)
-                        ruleRow("대상", "메이저 16개 · 전 시간봉 1분~월봉")
-                        ruleRow("레버리지", "BTC·ETH 25배 · SOL·XRP 20배 · 나머지 15배")
-                        ruleRow("진입", "풀 시드 전액 · 점수 9점 이상 · 상위 방향 일치 · 다니엘 최종 승인")
+                        ruleRow("대상", "대장 4개 BTC·ETH·SOL·XRP · 전 시간봉 1분~월봉")
+                        ruleRow("레버리지", "BTC·ETH 25배 · SOL·XRP 20배")
+                        ruleRow("진입", "풀 시드 전액 · 점수 11점 이상 · 신호 자동 진입")
                         ruleRow("손절", "포지션 ROE -5% (레버리지 기준, 수수료 포함)")
                         ruleRow("익절", "상한 없음 · +1R부터 본전/추적 손절")
                         ruleRow("복리", "자산이 늘고 줄면 다음 거래 수량 자동 재계산")
@@ -2856,7 +2864,7 @@ struct SettingsTab: View {
                         ruleRow("시세·차트·고래·청산", "OKX 공개 API (바이비트 지역 차단으로 대체)")
                         ruleRow("뉴스", "코인니스 · Cointelegraph · Decrypt · The Block · CNBC · Bloomberg · 연준")
                         ruleRow("계좌·포지션", account.isStale ? "연동 지연 · 마지막 숫자 표시 중" : (account.synced ? "실시간 연동 중" : "연동 데이터 없음"))
-                        ruleRow("주문", "실주문 없음 · 가상 머니 테스트 전용")
+                        ruleRow("주문", "자동매매 엔진 연동")
                     }
                     .padding(14)
                     .background(Color.white.opacity(0.05))

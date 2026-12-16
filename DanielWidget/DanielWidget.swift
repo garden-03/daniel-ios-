@@ -12,7 +12,7 @@ struct DeskEntry: TimelineEntry {
     var change24hPct: Double = 0
     var unrealizedPnl: Double = 0
     var roePct: Double = 0
-    var equity: Double = 100
+    var equity: Double = 1400000
     var spark: [Double] = []
     var qty: Double = 0
     var avgEntry: Double = 0
@@ -133,7 +133,7 @@ struct Provider: TimelineProvider {
         var e = DeskEntry(date: Date())
         e.asset = "BTC"; e.direction = ""; e.leverage = 0
         e.price = 0; e.change24hPct = 0; e.unrealizedPnl = 0
-        e.roePct = 0; e.equity = 100
+        e.roePct = 0; e.equity = 1400000
         e.spark = []
         return e
     }
@@ -213,6 +213,13 @@ struct DanielWidgetView: View {
     private func fmtMoney(_ v: Double) -> String {
         String(format: "%@%.2f", v >= 0 ? "+" : "-", abs(v))
     }
+    private func fmtEquity(_ v: Double) -> String {
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        f.minimumFractionDigits = 2
+        f.maximumFractionDigits = 2
+        return f.string(from: NSNumber(value: v)) ?? String(format: "%.2f", v)
+    }
 
     var body: some View {
         if family == .systemSmall {
@@ -234,7 +241,7 @@ struct DanielWidgetView: View {
                     .foregroundColor(.white)
                 Spacer()
                 VStack(alignment: .trailing, spacing: 0) {
-                    Text("자산 $\(String(format: "%.2f", entry.equity))")
+                    Text("자산 $\(fmtEquity(entry.equity))")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(.gray)
                         .lineLimit(1)
@@ -323,7 +330,7 @@ struct DanielWidgetView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(teal)
                     Spacer()
-                    Text("자산 $\(String(format: "%.2f", entry.equity))")
+                    Text("자산 $\(fmtEquity(entry.equity))")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(.gray)
                 }
@@ -333,7 +340,7 @@ struct DanielWidgetView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(.gray)
                     Spacer()
-                    Text("자산 $\(String(format: "%.2f", entry.equity))")
+                    Text("자산 $\(fmtEquity(entry.equity))")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(.gray)
                 }
