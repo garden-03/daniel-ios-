@@ -386,9 +386,14 @@ func fmtPrice(_ price: Double) -> String {
 }
 
 func fmtMoney(_ value: Double) -> String {
-    if value >= 1000000 { return String(format: "$%.1fM", value / 1000000) }
-    if value >= 1000 { return String(format: "$%.0fK", value / 1000) }
-    return String(format: "$%.0f", value)
+    if abs(value) >= 1000000 { return String(format: "$%.1fM", value / 1000000) }
+    if abs(value) >= 1000 { return String(format: "$%.1fK", value / 1000) }
+    return String(format: "$%.2f", value)
+}
+
+func fmtSignedMoney(_ value: Double) -> String {
+    if abs(value) >= 1000 { return (value >= 0 ? "+" : "") + fmtMoney(value) }
+    return String(format: "%+.2f$", value)
 }
 
 func leverage(for symbol: String) -> Int {
@@ -400,7 +405,7 @@ func leverage(for symbol: String) -> Int {
 let teal = Color(red: 0.1, green: 0.85, blue: 0.75)
 
 
-// MARK: - 계좌 연동 (웹 데스크 state.json)
+// MARK: - 계좌 연동 (ntfy 실시간 + state.json 폴백)
 
 struct AccountState {
     var equity: Double = 100
@@ -410,6 +415,7 @@ struct AccountState {
     var realizedPnl: Double = 0
     var fees: Double = 0
     var positionText: String = "포지션 없음"
+    var positionSymbol: String? = nil
     var positionRows: [(String, String)] = []
     var fills: [String] = []
     var dailyPnl: [String: Double] = [:]
@@ -419,11 +425,35 @@ struct AccountState {
 
 enum AccountService {
     static func fetch() async -> AccountState? {
+        if let live = await fetchNtfy() { return live }
         guard let url = URL(string: "https://raw.githubusercontent.com/garden-03/daniel-ios-/main/state.json") else { return nil }
         var req = URLRequest(url: url)
         req.cachePolicy = .reloadIgnoringLocalCacheData
         guard let (data, _) = try? await URLSession.shared.data(for: req),
               let obj = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        return parse(obj)
+    }
+
+    static func fetchNtfy() async -> AccountState? {
+        guard let url = URL(string: "https://ntfy.sh/daniel-desk-7f3k9x2m/json?poll=1&since=10m") else { return nil }
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        req.timeoutInterval = 8
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        // JSON lines: 각 줄 {"message": "<계좌 JSON 문자열>", ...} 최신 메시지 사용
+        for line in text.split(separator: "\n").reversed() {
+            guard let lineData = line.data(using: .utf8),
+                  let env = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
+                  let message = env["message"],
+                  let obj = (message as? [String: Any]) ?? (message as? String).flatMap({ try? JSONSerialization.jsonObject(with: Data($0.utf8)) }),
+                  let st = parse(obj) else { continue }
+            return st
+        }
+        return nil
+    }
+
+    static func parse(_ obj: Any) -> AccountState? {
         var root = dict(obj)
         if let inner = firstDict(root, ["paper", "account", "data", "state"]) { root.merge(inner) { _, new in new } }
         var st = AccountState()
@@ -441,6 +471,7 @@ enum AccountService {
             let dir = dirRaw.contains("short") || dirRaw.contains("sell") ? "숏" : "롱"
             if !sym.isEmpty {
                 st.positionText = "\(sym) \(dir)"
+                st.positionSymbol = sym
                 st.positionRows = [
                     ("코인", sym), ("방향", dir),
                     ("수량", fmtNum(num(pos, ["quantity", "qty", "size", "amount"]))),
@@ -449,7 +480,7 @@ enum AccountService {
                     ("레버리지", fmtNum(num(pos, ["leverage", "lev"]))),
                     ("증거금", fmtMoney(num(pos, ["margin", "usedMargin"]) ?? 0)),
                     ("손절가", fmtNum(num(pos, ["stopPrice", "stopLossPrice", "stop", "trailingStopPrice"]))),
-                    ("미실현 PnL", fmtMoney(num(pos, ["unrealizedPnl", "pnl", "upnl"]) ?? st.unrealizedPnl)),
+                    ("미실현 PnL", fmtSignedMoney(num(pos, ["unrealizedPnl", "pnl", "upnl"]) ?? st.unrealizedPnl)),
                 ]
                 st.unrealizedPnl = num(pos, ["unrealizedPnl", "pnl", "upnl"]) ?? st.unrealizedPnl
                 st.usedMargin = num(pos, ["margin", "usedMargin"]) ?? st.usedMargin
@@ -558,7 +589,7 @@ enum AccountService {
         let sym = str(d, ["symbol", "asset", "coin"]) ?? ""
         let side = str(d, ["direction", "side", "action", "decision", "status"]) ?? ""
         let price = num(d, ["price", "entryPrice", "exitPrice"]).map { fmtNum($0) } ?? ""
-        let pnl = num(d, ["realizedPnl", "pnl"]).map { fmtMoney($0) } ?? ""
+        let pnl = num(d, ["realizedPnl", "pnl"]).map { fmtSignedMoney($0) } ?? ""
         let reason = str(d, ["reason", "note"]) ?? ""
         return [sym, side, price, pnl, reason].filter { !$0.isEmpty }.joined(separator: " · ")
     }
@@ -574,6 +605,8 @@ struct ContentView: View {
     @State private var alertedKeys: Set<String> = []
     @State private var account = AccountState()
     @State private var tab: Int = 0
+    @State private var userPickedSymbol: Bool = false
+    @State private var autoSettingSymbol: Bool = false
 
     private func tabButton(_ index: Int, _ title: String, _ icon: String) -> some View {
         Button { tab = index } label: {
@@ -593,9 +626,10 @@ struct ContentView: View {
                 switch tab {
                 case 0: ChartTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account)
                 case 1: PositionTab(signalText: signalText, lastEval: lastEval, account: account)
-                case 2: SignalTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account)
-                case 3: AnalysisTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account)
-                case 4: NewsTab(signalText: signalText, lastEval: lastEval, account: account)
+                case 2: CalendarTab(signalText: signalText, lastEval: lastEval, account: account)
+                case 3: SignalTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account)
+                case 4: AnalysisTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account)
+                case 5: NewsTab(signalText: signalText, lastEval: lastEval, account: account)
                 default: SettingsView()
                 }
             }
@@ -603,10 +637,11 @@ struct ContentView: View {
             HStack(spacing: 0) {
                 tabButton(0, "차트", "chart.line.uptrend.xyaxis")
                 tabButton(1, "포지션", "list.bullet.rectangle")
-                tabButton(2, "신호", "waveform.path.ecg")
-                tabButton(3, "분석", "chart.bar.xaxis")
-                tabButton(4, "뉴스", "newspaper")
-                tabButton(5, "설정", "gearshape")
+                tabButton(2, "달력", "calendar")
+                tabButton(3, "신호", "waveform.path.ecg")
+                tabButton(4, "분석", "chart.bar.xaxis")
+                tabButton(5, "뉴스", "newspaper")
+                tabButton(6, "설정", "gearshape")
             }
             .padding(.top, 8)
             .background(Color(white: 0.08))
@@ -617,7 +652,13 @@ struct ContentView: View {
         .task {
             var prevPrices: [String: Double] = [:]
             while !Task.isCancelled {
-                if let fetchedAccount = await AccountService.fetch() { account = fetchedAccount }
+                if let fetchedAccount = await AccountService.fetch() {
+                    account = fetchedAccount
+                    if !userPickedSymbol, let posSym = fetchedAccount.positionSymbol, posSym != symbol {
+                        autoSettingSymbol = true
+                        symbol = posSym
+                    }
+                }
                 if let fetched = try? await MarketService.fetchMajors() {
                     coins = fetched
                     lastEval = Date()
@@ -638,8 +679,12 @@ struct ContentView: View {
                         signalText = "신호 감지 · \(top.symbol) \(top.change24hPct >= 0 ? "롱" : "숏") 체크리스트 확인 중"
                     }
                 }
-                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                try? await Task.sleep(nanoseconds: 10_000_000_000)
             }
+        }
+        .onChange(of: symbol) { newSymbol in
+            if autoSettingSymbol { autoSettingSymbol = false; return }
+            userPickedSymbol = newSymbol != account.positionSymbol
         }
     }
 }
@@ -677,11 +722,11 @@ struct DeskHeader: View {
                     .overlay(Capsule().stroke(Color.gray.opacity(0.5)))
             }
             HStack(spacing: 0) {
-                accountCell(title: "자산 (USDT)", value: fmtMoney(account.equity), sub: account.synced ? "웹 데스크 연동" : "오늘 +0.00$")
+                accountCell(title: "자산 (USDT)", value: fmtMoney(account.equity), sub: account.synced ? "실시간 연동" : "오늘 +0.00$")
                 Divider().frame(height: 44).background(Color.gray.opacity(0.4))
                 accountCell(title: "가용 잔고", value: fmtMoney(account.available), sub: "사용 증거금 \(fmtMoney(account.usedMargin))")
                 Divider().frame(height: 44).background(Color.gray.opacity(0.4))
-                accountCell(title: "미실현 PnL", value: fmtMoney(account.unrealizedPnl), sub: account.positionText)
+                accountCell(title: "미실현 PnL", value: fmtSignedMoney(account.unrealizedPnl), sub: account.positionText)
             }
             .padding(.vertical, 8)
             .background(Color.white.opacity(0.05))
@@ -1133,7 +1178,7 @@ struct PositionTab: View {
                             Text(account.positionRows.isEmpty ? "열린 포지션 없음 · 관망 중" : account.positionText)
                                 .foregroundColor(account.positionRows.isEmpty ? .gray : .white)
                             Spacer()
-                            Text(account.synced ? "웹 연동" : "다음 신호 대기").font(.caption).foregroundColor(teal)
+                            Text(account.synced ? "실시간" : "다음 신호 대기").font(.caption).foregroundColor(teal)
                         }
                         ForEach(Array(account.positionRows.enumerated()), id: \.offset) { _, item in
                             row(item.0, item.1)
@@ -1142,8 +1187,8 @@ struct PositionTab: View {
                         row("자산", fmtMoney(account.equity))
                         row("가용 잔고", fmtMoney(account.available))
                         row("사용 증거금", fmtMoney(account.usedMargin))
-                        row("미실현 PnL", fmtMoney(account.unrealizedPnl))
-                        row("실현 PnL", fmtMoney(account.realizedPnl))
+                        row("미실현 PnL", fmtSignedMoney(account.unrealizedPnl))
+                        row("실현 PnL", fmtSignedMoney(account.realizedPnl))
                         row("누적 수수료", fmtMoney(account.fees))
                         row("진입 방식", "풀 시드 · 다니엘 최종 승인")
                         row("레버리지", "BTC·ETH 25배 / SOL·XRP 20배 / 나머지 15배")
@@ -1206,6 +1251,26 @@ struct PositionTab: View {
 }
 
 // MARK: - PnL 달력
+
+struct CalendarTab: View {
+    var signalText: String
+    var lastEval: Date?
+    var account: AccountState = AccountState()
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 12) {
+                    DeskHeader(signalText: signalText, lastEval: lastEval, account: account)
+                    PnlCalendarView(dailyPnl: account.dailyPnl)
+                }
+                .padding(14)
+            }
+            .background(Color.black)
+            .navigationTitle("달력")
+            .navigationBarTitleDisplayMode(.inline)
+        }
+    }
+}
 
 struct PnlCalendarView: View {
     var dailyPnl: [String: Double] = [:]
