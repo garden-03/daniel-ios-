@@ -194,12 +194,80 @@ struct DanielWidgetView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: family == .systemSmall ? 4 : 6) {
+        if family == .systemSmall {
+            smallView
+        } else {
+            mediumView
+        }
+    }
+
+    // 작은 위젯 전용: Daniel, 코인·방향·레버리지, 큰 현재가, PnL·ROE, 자산만
+    private var smallView: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 3) {
+                Image(systemName: "bolt.fill")
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundColor(.green)
+                Text("Daniel")
+                    .font(.system(size: 15, weight: .heavy))
+                    .foregroundColor(.white)
+                Spacer()
+                Text("자산 $\(String(format: "%.2f", entry.equity))")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(.gray)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            }
+            HStack(spacing: 5) {
+                Text(entry.asset)
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(.white)
+                    .lineLimit(1)
+                if entry.hasPosition {
+                    Text(entry.isLong ? "롱" : "숏")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundColor(.black)
+                        .padding(.horizontal, 6).padding(.vertical, 2)
+                        .background(entry.isLong ? Color.green : Color.red)
+                        .cornerRadius(4)
+                    Text("\(Int(entry.leverage))배")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(teal)
+                } else {
+                    Text("관망 중")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(.gray)
+                }
+            }
+            Spacer(minLength: 0)
+            Text(fmtPrice(entry.price))
+                .font(.system(size: 30, weight: .heavy))
+                .foregroundColor(.white)
+                .lineLimit(1)
+                .minimumScaleFactor(0.5)
+            if entry.hasPosition {
+                Text("PnL \(fmtMoney(entry.unrealizedPnl))$ · ROE \(String(format: "%@%.2f%%", entry.roePct >= 0 ? "+" : "", entry.roePct))")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(accent)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.7)
+            } else {
+                Text(String(format: "%@%.2f%%", entry.change24hPct >= 0 ? "+" : "", entry.change24hPct))
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(entry.change24hPct >= 0 ? .green : .red)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var mediumView: some View {
+        VStack(alignment: .leading, spacing: 6) {
             // 헤더: 코인 + Daniel 로고 느낌
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 1) {
                     Text("\(entry.asset)USDT")
-                        .font(.system(size: family == .systemSmall ? 15 : 17, weight: .bold))
+                        .font(.system(size: 17, weight: .bold))
                         .foregroundColor(.white)
                     Text(entry.date, format: .dateTime.month(.twoDigits).day(.twoDigits).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
                         .font(.system(size: 11))
@@ -211,7 +279,7 @@ struct DanielWidgetView: View {
                         .font(.system(size: 13, weight: .bold))
                         .foregroundColor(.green)
                     Text("Daniel")
-                        .font(.system(size: family == .systemSmall ? 14 : 16, weight: .heavy))
+                        .font(.system(size: 16, weight: .heavy))
                         .foregroundColor(.white)
                 }
             }
@@ -247,17 +315,16 @@ struct DanielWidgetView: View {
 
             // 스파크라인
             Sparkline(values: entry.spark, color: accent)
-                .frame(height: family == .systemSmall ? 34 : 44)
+                .frame(height: 44)
 
             // 현재가 + 변동/PnL
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(fmtPrice(entry.price))
-                    .font(.system(size: family == .systemSmall ? 24 : 30, weight: .heavy))
+                    .font(.system(size: 30, weight: .heavy))
                     .foregroundColor(.white)
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
-                if family != .systemSmall {
-                    VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 0) {
                         Text(String(format: "%@%.2f%%", entry.change24hPct >= 0 ? "+" : "", entry.change24hPct))
                             .font(.system(size: 13, weight: .bold))
                             .foregroundColor(entry.change24hPct >= 0 ? .green : .red)
@@ -266,22 +333,10 @@ struct DanielWidgetView: View {
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundColor(accent)
                         }
-                    }
-                }
-            }
-            if family == .systemSmall {
-                if entry.hasPosition {
-                    Text("PnL \(fmtMoney(entry.unrealizedPnl))$ · \(String(format: "%@%.2f%%", entry.roePct >= 0 ? "+" : "", entry.roePct))")
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(accent)
-                } else {
-                    Text(String(format: "%@%.2f%%", entry.change24hPct >= 0 ? "+" : "", entry.change24hPct))
-                        .font(.system(size: 13, weight: .bold))
-                        .foregroundColor(entry.change24hPct >= 0 ? .green : .red)
                 }
             }
         }
-        .padding(family == .systemSmall ? 12 : 14)
+        .padding(14)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }
