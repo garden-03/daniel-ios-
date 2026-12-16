@@ -14,6 +14,10 @@ struct DeskEntry: TimelineEntry {
     var roePct: Double = 0
     var equity: Double = 100
     var spark: [Double] = []
+    var qty: Double = 0
+    var avgEntry: Double = 0
+    var margin: Double = 0
+    var cashBalance: Double = 0
     var hasPosition: Bool { !direction.isEmpty }
     var isLong: Bool { direction == "long" }
 }
@@ -28,27 +32,19 @@ enum WidgetService {
         "https://raw.githubusercontent.com/garden-03/daniel-ios-/main/state.json",
     ]
 
-    // ntfy 최신 메시지(JSON 문자열 또는 객체)에서 계좌 상태 추출, 실패하면 state.json 폴백
+    // 체결 즉시 발행되는 superjsonblob을 먼저 읽고, 실패하면 옛 경로에서
+    // serverNow가 가장 최신인 것을 쓴다. (ntfy 옛 메시지가 최신 상태를 덮지 않게)
     private static func fetchState() async -> [String: Any]? {
-        var request = URLRequest(url: ntfyURL)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-        request.timeoutInterval = 8
-        if let (data, _) = try? await URLSession.shared.data(for: request),
-           let text = String(data: data, encoding: .utf8) {
-            var latest: [String: Any]?
-            for line in text.split(separator: "\n") {
-                guard let lineData = line.data(using: .utf8),
-                      let obj = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-                      (obj["event"] as? String) == "message" else { continue }
-                if let message = obj["message"] as? [String: Any] {
-                    latest = message
-                } else if let message = obj["message"] as? String,
-                          let msgData = message.data(using: .utf8),
-                          let parsed = try? JSONSerialization.jsonObject(with: msgData) as? [String: Any] {
-                    latest = parsed
-                }
+        if let url = URL(string: "https://superjsonblob.com/api/jsonBlob/3dacdec1-4e8f-43d5-8707-9fb61d9636e3") {
+            var req = URLRequest(url: url)
+            req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+            req.timeoutInterval = 6
+            req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            if let (data, response) = try? await URLSession.shared.data(for: req),
+               (response as? HTTPURLResponse)?.statusCode == 200,
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                return root
             }
-            if let latest { return latest }
         }
         var best: [String: Any]?
         var bestNow: Double = -1
@@ -79,6 +75,7 @@ enum WidgetService {
                 }
             }
             entry.equity = num(root["equity"]) ?? entry.equity
+            entry.cashBalance = num(root["cashBalance"]) ?? 0
             entry.unrealizedPnl = num(root["unrealizedPnl"]) ?? 0
             if let pos = root["position"] as? [String: Any],
                let asset = (pos["asset"] as? String) ?? (pos["symbol"] as? String), !asset.isEmpty {
@@ -88,6 +85,9 @@ enum WidgetService {
                 entry.price = num(pos["markPrice"]) ?? num(pos["avgEntryPrice"]) ?? 0
                 entry.unrealizedPnl = num(pos["unrealizedPnl"]) ?? entry.unrealizedPnl
                 entry.roePct = num(pos["roePct"]) ?? num(pos["netRoePct"]) ?? 0
+                entry.qty = num(pos["quantity"]) ?? num(pos["qty"]) ?? 0
+                entry.avgEntry = num(pos["avgEntryPrice"]) ?? num(pos["averageEntryPrice"]) ?? num(pos["entryPrice"]) ?? 0
+                entry.margin = num(pos["margin"]) ?? num(pos["usedMargin"]) ?? 0
             }
         }
         // 2) OKX 실시간 티커 + 1분 캔들 스파크라인
@@ -100,6 +100,14 @@ enum WidgetService {
             if let open = num(row["open24h"]), open > 0, entry.price > 0 {
                 entry.change24hPct = (entry.price - open) / open * 100
             }
+        }
+        // OKX 현재가로 미실현 PnL·자산·ROE를 위젯 갱신 시점에 다시 계산
+        if entry.hasPosition, entry.qty > 0, entry.avgEntry > 0, entry.price > 0 {
+            let gross = entry.isLong ? entry.qty * (entry.price - entry.avgEntry)
+                                     : entry.qty * (entry.avgEntry - entry.price)
+            entry.unrealizedPnl = gross
+            if entry.cashBalance != 0 { entry.equity = entry.cashBalance + gross }
+            if entry.margin > 0 { entry.roePct = gross / entry.margin * 100 }
         }
         if let url = URL(string: "https://www.okx.com/api/v5/market/candles?instId=\(inst)&bar=1m&limit=60"),
            let (data, _) = try? await URLSession.shared.data(from: url),

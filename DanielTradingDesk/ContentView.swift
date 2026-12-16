@@ -84,9 +84,9 @@ struct Candle: Identifiable {
     let id: Int
     let ts: Double
     let open: Double
-    let high: Double
-    let low: Double
-    let close: Double
+    var high: Double
+    var low: Double
+    var close: Double
     let volume: Double
 }
 
@@ -639,6 +639,9 @@ struct AccountState {
     var fundingPnl: Double = 0
     var nextEntryMargin: Double = 100
     var serverNow: Double = 0
+    var cashBalance: Double = 0
+    var reservedMargin: Double = 0
+    var livePrice: Double = 0
     var posBreakeven: Double = 0
     var posActivation: Double = 0
     var posHoldingSeconds: Double = 0
@@ -647,6 +650,36 @@ struct AccountState {
     var hasPosition: Bool { positionSymbol != nil }
     var syncAgeSeconds: Double { serverNow > 0 ? max(0, Date().timeIntervalSince1970 - serverNow) : 0 }
     var isStale: Bool { synced && serverNow > 0 && syncAgeSeconds > 180 }
+
+    // OKX 실시간 가격으로 미실현 PnL·자산·ROE를 앱에서 즉시 다시 계산한다.
+    // 서버 숫자는 체결/자산 기준점, 가격 변동분(delta)만 실시간으로 얹는다.
+    func applyingLivePrice(_ price: Double?) -> AccountState {
+        guard hasPosition, posQty > 0, posAvg > 0, let price, price > 0 else { return self }
+        var st = self
+        let gross = posDirection == "롱" ? posQty * (price - posAvg) : posQty * (posAvg - price)
+        let delta = gross - unrealizedPnl
+        st.livePrice = price
+        st.posMark = price
+        st.unrealizedPnl = gross
+        st.equity = equity + delta
+        st.dailyPnlValue = dailyPnlValue + delta
+        st.available = max(0, st.equity - usedMargin - reservedMargin)
+        st.nextEntryMargin = st.equity
+        st.posNotional = posQty * price
+        if posMargin > 0 {
+            st.posRoe = gross / posMargin * 100
+            st.posNetRoe = posNetRoe + delta / posMargin * 100
+        }
+        if initialEquity > 0 { st.cumulativeReturnPct = (st.equity / initialEquity - 1) * 100 }
+        st.peakEquity = max(peakEquity, st.equity)
+        if st.peakEquity > 0 { st.currentDrawdownPct = max(0, (1 - st.equity / st.peakEquity) * 100) }
+        if posLiq > 0 { st.posLiqDistancePct = abs(price - posLiq) / price * 100 }
+        if st.positionRows.count > 8 {
+            st.positionRows[4] = ("현재가", AccountService.fmtNum(price))
+            st.positionRows[8] = ("미실현 PnL", fmtSignedMoney(gross))
+        }
+        return st
+    }
 }
 
 enum AccountService {
@@ -674,6 +707,19 @@ enum AccountService {
             candidates.append(st)
         }
         return candidates.max(by: { $0.serverNow < $1.serverNow })
+    }
+
+    // 체결 즉시 반영용: 엔진이 체결 직후 덮어쓰는 blob만 1초 간격으로 읽는다.
+    static func fetchFast() async -> AccountState? {
+        guard let url = URL(string: "https://superjsonblob.com/api/jsonBlob/3dacdec1-4e8f-43d5-8707-9fb61d9636e3") else { return nil }
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        req.timeoutInterval = 4
+        req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        guard let (data, response) = try? await URLSession.shared.data(for: req),
+              (response as? HTTPURLResponse)?.statusCode == 200,
+              let obj = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        return parse(obj)
     }
 
     static func fetchNtfy() async -> AccountState? {
@@ -716,10 +762,16 @@ enum AccountService {
         st.fundingPnl = num(root, ["fundingPnl"]) ?? 0
         st.nextEntryMargin = num(root, ["nextEntryMarginUsd"]) ?? st.equity
         st.serverNow = num(root, ["serverNow"]) ?? 0
+        st.cashBalance = num(root, ["cashBalance"]) ?? 0
+        st.reservedMargin = num(root, ["reservedMargin"]) ?? 0
         let pos = firstDict(root, ["position", "openPosition", "currentPosition"])
             ?? (array(root, ["positions", "openPositions"]).first.map(dict))
         if let pos {
-            let sym = str(pos, ["symbol", "asset", "coin", "instId"]) ?? ""
+            // 서버 symbol은 "AVAXUSDT" 형태라 코인명만 남긴다 (실시간 가격 조회 키)
+            var sym = str(pos, ["asset", "coin", "symbol", "instId"]) ?? ""
+            sym = sym.replacingOccurrences(of: "-USDT-SWAP", with: "")
+                     .replacingOccurrences(of: "USDT", with: "")
+                     .uppercased()
             let dirRaw = (str(pos, ["direction", "side"]) ?? "").lowercased()
             let dir = dirRaw.contains("short") || dirRaw.contains("sell") ? "숏" : "롱"
             if !sym.isEmpty {
@@ -899,6 +951,117 @@ func stableHash(_ text: String) -> String {
     return String(h, radix: 16)
 }
 
+
+// MARK: - OKX 실시간 가격 (웹소켓)
+//
+// 메이저 16개 tickers 채널을 구독해 가격을 실시간으로 받는다.
+// 화면 갱신 과부하를 막기 위해 0.25초 단위로 모아 반영한다.
+@MainActor
+final class LiveTickerService: ObservableObject {
+    @Published var prices: [String: CoinPrice] = [:]
+    @Published var connected: Bool = false
+    private var task: URLSessionWebSocketTask?
+    private var started = false
+    private var pending: [String: CoinPrice] = [:]
+    private var lastMessageAt: Date = .distantPast
+    // 웹소켓이 끊기면 이 코인들(보유+선택)만 REST로 1초 폴링한다
+    var focusSymbols: Set<String> = ["BTC"]
+
+    func start() {
+        guard !started else { return }
+        started = true
+        Task { await flushLoop() }
+        Task { await connectLoop() }
+        Task { await restFallbackLoop() }
+    }
+
+    private func flushLoop() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if !pending.isEmpty {
+                for (k, v) in pending { prices[k] = v }
+                pending.removeAll()
+            }
+        }
+    }
+
+    private func connectLoop() async {
+        var backoff: UInt64 = 1
+        while !Task.isCancelled {
+            guard let url = URL(string: "wss://ws.okx.com:8443/ws/v5/public") else { return }
+            let ws = URLSession.shared.webSocketTask(with: url)
+            task = ws
+            ws.resume()
+            let args = MarketService.majors.map { "{\"channel\":\"tickers\",\"instId\":\"\($0)-USDT-SWAP\"}" }.joined(separator: ",")
+            try? await ws.send(.string("{\"op\":\"subscribe\",\"args\":[\(args)]}"))
+            let pingTask = Task {
+                while !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 20_000_000_000)
+                    try? await ws.send(.string("ping"))
+                }
+            }
+            do {
+                while !Task.isCancelled {
+                    let message = try await ws.receive()
+                    connected = true
+                    lastMessageAt = Date()
+                    backoff = 1
+                    switch message {
+                    case .string(let text): handle(text)
+                    case .data(let data):
+                        if let text = String(data: data, encoding: .utf8) { handle(text) }
+                    @unknown default: break
+                    }
+                }
+            } catch {
+                connected = false
+            }
+            pingTask.cancel()
+            ws.cancel(with: .goingAway, reason: nil)
+            try? await Task.sleep(nanoseconds: backoff * 1_000_000_000)
+            backoff = min(backoff * 2, 10)
+        }
+    }
+
+    private func restFallbackLoop() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            guard Date().timeIntervalSince(lastMessageAt) > 3 else { continue }
+            for sym in focusSymbols where MarketService.majors.contains(sym) {
+                guard let url = URL(string: "https://www.okx.com/api/v5/market/ticker?instId=\(sym)-USDT-SWAP") else { continue }
+                var req = URLRequest(url: url)
+                req.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+                req.timeoutInterval = 4
+                guard let (data, _) = try? await URLSession.shared.data(for: req),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let row = (obj["data"] as? [[String: Any]])?.first,
+                      let last = Double(row["last"] as? String ?? ""), last > 0 else { continue }
+                let open = Double(row["open24h"] as? String ?? "") ?? 0
+                let change = open > 0 ? (last - open) / open * 100 : (prices[sym]?.change24hPct ?? 0)
+                pending[sym] = CoinPrice(symbol: sym, price: last, change24hPct: change)
+            }
+        }
+    }
+
+    private func handle(_ text: String) {
+        guard text != "pong",
+              let data = text.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rows = obj["data"] as? [[String: Any]] else { return }
+        for row in rows {
+            guard let instId = row["instId"] as? String,
+                  let last = Double(row["last"] as? String ?? ""), last > 0 else { continue }
+            let parts = instId.split(separator: "-")
+            guard parts.count == 3 else { continue }
+            let sym = String(parts[0])
+            guard MarketService.majors.contains(sym) else { continue }
+            let open = Double(row["open24h"] as? String ?? "") ?? 0
+            let change = open > 0 ? (last - open) / open * 100 : (prices[sym]?.change24hPct ?? 0)
+            pending[sym] = CoinPrice(symbol: sym, price: last, change24hPct: change)
+        }
+    }
+}
+
 // MARK: - 루트
 
 struct ContentView: View {
@@ -911,6 +1074,20 @@ struct ContentView: View {
     @State private var tab: Int = 0
     @State private var userPickedSymbol: Bool = false
     @State private var autoSettingSymbol: Bool = false
+    @StateObject private var live = LiveTickerService()
+
+    // 웹소켓 실시간 가격이 있으면 REST 가격 위에 덮어쓴다
+    private var displayCoins: [CoinPrice] {
+        if live.prices.isEmpty { return coins }
+        var bySymbol: [String: CoinPrice] = [:]
+        for c in coins { bySymbol[c.symbol] = c }
+        for (k, v) in live.prices { bySymbol[k] = v }
+        return MarketService.majors.compactMap { bySymbol[$0] }
+    }
+    // 포지션 코인의 실시간 가격으로 PnL·자산을 즉시 다시 계산한 계좌
+    private var displayAccount: AccountState {
+        account.applyingLivePrice(account.positionSymbol.flatMap { live.prices[$0]?.price })
+    }
 
     private func tabButton(_ index: Int, _ title: String, _ icon: String) -> some View {
         Button { tab = index } label: {
@@ -927,21 +1104,21 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             ZStack {
-                ChartTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account)
+                ChartTab(coins: displayCoins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: displayAccount)
                     .opacity(tab == 0 ? 1 : 0).allowsHitTesting(tab == 0)
-                PositionTab(signalText: signalText, lastEval: lastEval, account: account)
+                PositionTab(signalText: signalText, lastEval: lastEval, account: displayAccount)
                     .opacity(tab == 1 ? 1 : 0).allowsHitTesting(tab == 1)
-                CalendarTab(signalText: signalText, lastEval: lastEval, account: account)
+                CalendarTab(signalText: signalText, lastEval: lastEval, account: displayAccount)
                     .opacity(tab == 2 ? 1 : 0).allowsHitTesting(tab == 2)
-                SignalTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account, onSelect: { tab = 0 })
+                SignalTab(coins: displayCoins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: displayAccount, onSelect: { tab = 0 })
                     .opacity(tab == 3 ? 1 : 0).allowsHitTesting(tab == 3)
-                AnalysisTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account, onSelect: { tab = 0 })
+                AnalysisTab(coins: displayCoins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: displayAccount, onSelect: { tab = 0 })
                     .opacity(tab == 4 ? 1 : 0).allowsHitTesting(tab == 4)
-                NewsTab(signalText: signalText, lastEval: lastEval, account: account)
+                NewsTab(signalText: signalText, lastEval: lastEval, account: displayAccount)
                     .opacity(tab == 5 ? 1 : 0).allowsHitTesting(tab == 5)
-                DanielChatTab(signalText: signalText, lastEval: lastEval, account: account)
+                DanielChatTab(signalText: signalText, lastEval: lastEval, account: displayAccount)
                     .opacity(tab == 6 ? 1 : 0).allowsHitTesting(tab == 6)
-                SettingsTab(signalText: signalText, lastEval: lastEval, account: account)
+                SettingsTab(signalText: signalText, lastEval: lastEval, account: displayAccount)
                     .opacity(tab == 7 ? 1 : 0).allowsHitTesting(tab == 7)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -960,21 +1137,45 @@ struct ContentView: View {
         }
         .tint(teal)
         .background(Color.black)
-        .onAppear { NotifyService.requestPermission() }
+        .onAppear {
+            NotifyService.requestPermission()
+            live.start()
+        }
         .task {
-            var prevPrices: [String: Double] = [:]
+            // 계좌·포지션: 체결 즉시 발행되는 blob을 1초 간격으로 읽는다.
+            // 15초마다/실패 시에만 옛 경로까지 확인한다.
+            var tick = 0
             while !Task.isCancelled {
-                if let fetchedAccount = await AccountService.fetch() {
+                let cycleStart = Date()
+                tick += 1
+                var fetchedAccount = await AccountService.fetchFast()
+                if fetchedAccount == nil || tick % 15 == 0 {
+                    if let fallback = await AccountService.fetch(),
+                       fallback.serverNow > (fetchedAccount?.serverNow ?? 0) {
+                        fetchedAccount = fallback
+                    }
+                }
+                if let fetchedAccount, fetchedAccount.serverNow >= account.serverNow {
                     if let latest = fetchedAccount.decisions.first, latest != account.decisions.first, account.synced {
                         NotifyService.send(title: "다니엘 판단", body: latest, id: "decision-\(stableHash(latest))", categoryKey: "signalAlerts")
                     }
+                    let changed = fetchedAccount.serverNow != account.serverNow
                     account = fetchedAccount
-                    WidgetCenter.shared.reloadAllTimelines()
+                    if changed { WidgetCenter.shared.reloadAllTimelines() }
                     if !userPickedSymbol, let posSym = fetchedAccount.positionSymbol, posSym != symbol {
                         autoSettingSymbol = true
                         symbol = posSym
                     }
                 }
+                let elapsed = Date().timeIntervalSince(cycleStart)
+                let remain = max(0.2, 1.0 - elapsed)
+                try? await Task.sleep(nanoseconds: UInt64(remain * 1_000_000_000))
+            }
+        }
+        .task {
+            // REST 시세는 웹소켓 끊김 대비 폴백 + 급변 알림용으로 30초 간격
+            var prevPrices: [String: Double] = [:]
+            while !Task.isCancelled {
                 if let fetched = try? await MarketService.fetchMajors() {
                     coins = fetched
                     lastEval = Date()
@@ -995,12 +1196,16 @@ struct ContentView: View {
                         signalText = "신호 감지 · \(top.symbol) \(top.change24hPct >= 0 ? "롱" : "숏") 체크리스트 확인 중"
                     }
                 }
-                try? await Task.sleep(nanoseconds: 10_000_000_000)
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
             }
         }
         .onChange(of: symbol) { newSymbol in
+            live.focusSymbols = Set([newSymbol, account.positionSymbol].compactMap { $0 })
             if autoSettingSymbol { autoSettingSymbol = false; return }
             userPickedSymbol = newSymbol != account.positionSymbol
+        }
+        .onChange(of: account.positionSymbol) { posSym in
+            live.focusSymbols = Set([symbol, posSym].compactMap { $0 })
         }
     }
 }
@@ -1218,8 +1423,14 @@ struct ChartTab: View {
             .task(id: symbol + bar) {
                 while !Task.isCancelled {
                     await load()
-                    try? await Task.sleep(nanoseconds: 30_000_000_000)
+                    try? await Task.sleep(nanoseconds: 10_000_000_000)
                 }
+            }
+            .onChange(of: coins.first(where: { $0.symbol == symbol })?.price ?? 0) { price in
+                guard price > 0, !candles.isEmpty else { return }
+                candles[candles.count - 1].close = price
+                candles[candles.count - 1].high = max(candles[candles.count - 1].high, price)
+                candles[candles.count - 1].low = min(candles[candles.count - 1].low, price)
             }
             .refreshable { await load() }
         }
