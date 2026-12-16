@@ -399,6 +399,100 @@ func leverage(for symbol: String) -> Int {
 
 let teal = Color(red: 0.1, green: 0.85, blue: 0.75)
 
+
+// MARK: - 계좌 연동 (웹 데스크 state.json)
+
+struct AccountState {
+    var equity: Double = 100
+    var available: Double = 100
+    var usedMargin: Double = 0
+    var unrealizedPnl: Double = 0
+    var realizedPnl: Double = 0
+    var fees: Double = 0
+    var positionText: String = "포지션 없음"
+    var positionRows: [(String, String)] = []
+    var fills: [String] = []
+    var decisions: [String] = []
+    var synced: Bool = false
+}
+
+enum AccountService {
+    static func fetch() async -> AccountState? {
+        guard let url = URL(string: "https://raw.githubusercontent.com/garden-03/daniel-ios-/main/state.json") else { return nil }
+        var req = URLRequest(url: url)
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        guard let (data, _) = try? await URLSession.shared.data(for: req),
+              let obj = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        var root = dict(obj)
+        if let inner = firstDict(root, ["paper", "account", "data", "state"]) { root.merge(inner) { _, new in new } }
+        var st = AccountState()
+        st.equity = num(root, ["equity", "totalEquity", "balance", "cashBalance"]) ?? 100
+        st.available = num(root, ["availableBalance", "available", "freeBalance", "cashBalance"]) ?? st.equity
+        st.usedMargin = num(root, ["usedMargin", "marginUsed", "reservedMargin"]) ?? 0
+        st.unrealizedPnl = num(root, ["unrealizedPnl", "unrealisedPnl", "upnl"]) ?? 0
+        st.realizedPnl = num(root, ["realizedPnl", "realisedPnl", "pnl"]) ?? 0
+        st.fees = num(root, ["feesPaid", "fees", "totalFees", "fee"]) ?? 0
+        let pos = firstDict(root, ["position", "openPosition", "currentPosition"])
+            ?? (array(root, ["positions", "openPositions"]).first.map(dict))
+        if let pos {
+            let sym = str(pos, ["symbol", "asset", "coin", "instId"]) ?? ""
+            let dirRaw = (str(pos, ["direction", "side"]) ?? "").lowercased()
+            let dir = dirRaw.contains("short") || dirRaw.contains("sell") ? "숏" : "롱"
+            if !sym.isEmpty {
+                st.positionText = "\(sym) \(dir)"
+                st.positionRows = [
+                    ("코인", sym), ("방향", dir),
+                    ("수량", fmtNum(num(pos, ["quantity", "qty", "size", "amount"]))),
+                    ("평단가", fmtNum(num(pos, ["avgEntryPrice", "averageEntryPrice", "entryPrice", "avgPrice"]))),
+                    ("현재가", fmtNum(num(pos, ["markPrice", "lastPrice", "currentPrice"]))),
+                    ("레버리지", fmtNum(num(pos, ["leverage", "lev"]))),
+                    ("증거금", fmtMoney(num(pos, ["margin", "usedMargin"]) ?? 0)),
+                    ("손절가", fmtNum(num(pos, ["stopPrice", "stopLossPrice", "stop", "trailingStopPrice"]))),
+                    ("미실현 PnL", fmtMoney(num(pos, ["unrealizedPnl", "pnl", "upnl"]) ?? st.unrealizedPnl)),
+                ]
+                st.unrealizedPnl = num(pos, ["unrealizedPnl", "pnl", "upnl"]) ?? st.unrealizedPnl
+                st.usedMargin = num(pos, ["margin", "usedMargin"]) ?? st.usedMargin
+            }
+        }
+        st.fills = array(root, ["fills", "fillHistory", "trades", "history"]).prefix(20).map { line(dict($0)) }
+        st.decisions = array(root, ["decisions", "danielDecisions", "decisionHistory", "recent"]).prefix(20).map { line(dict($0)) }
+        st.synced = true
+        return st
+    }
+    static func dict(_ v: Any?) -> [String: Any] { v as? [String: Any] ?? [:] }
+    static func firstDict(_ d: [String: Any], _ keys: [String]) -> [String: Any]? {
+        for k in keys { if let v = d[k] as? [String: Any] { return v } }
+        return nil
+    }
+    static func array(_ d: [String: Any], _ keys: [String]) -> [Any] {
+        for k in keys { if let v = d[k] as? [Any] { return v } }
+        return []
+    }
+    static func num(_ d: [String: Any], _ keys: [String]) -> Double? {
+        for k in keys {
+            if let v = d[k] as? NSNumber { return v.doubleValue }
+            if let v = d[k] as? String, let n = Double(v) { return n }
+        }
+        return nil
+    }
+    static func str(_ d: [String: Any], _ keys: [String]) -> String? {
+        for k in keys { if let v = d[k] as? String, !v.isEmpty { return v } }
+        return nil
+    }
+    static func fmtNum(_ v: Double?) -> String {
+        guard let v else { return "-" }
+        return v >= 100 ? String(format: "%.2f", v) : String(format: "%.6g", v)
+    }
+    static func line(_ d: [String: Any]) -> String {
+        let sym = str(d, ["symbol", "asset", "coin"]) ?? ""
+        let side = str(d, ["direction", "side", "action", "decision", "status"]) ?? ""
+        let price = num(d, ["price", "entryPrice", "exitPrice"]).map { fmtNum($0) } ?? ""
+        let pnl = num(d, ["realizedPnl", "pnl"]).map { fmtMoney($0) } ?? ""
+        let reason = str(d, ["reason", "note"]) ?? ""
+        return [sym, side, price, pnl, reason].filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+}
+
 // MARK: - 루트
 
 struct ContentView: View {
@@ -407,21 +501,44 @@ struct ContentView: View {
     @State private var lastEval: Date? = nil
     @State private var signalText: String = "신호 감지 · 체크리스트 확인 중"
     @State private var alertedKeys: Set<String> = []
+    @State private var account = AccountState()
+    @State private var tab: Int = 0
+
+    private func tabButton(_ index: Int, _ title: String, _ icon: String) -> some View {
+        Button { tab = index } label: {
+            VStack(spacing: 3) {
+                Image(systemName: icon).font(.system(size: 18))
+                Text(title).font(.caption2)
+            }
+            .foregroundColor(tab == index ? teal : .gray)
+            .frame(maxWidth: .infinity)
+            .padding(.bottom, 4)
+        }
+    }
 
     var body: some View {
-        TabView {
-            ChartTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval)
-                .tabItem { Label("차트", systemImage: "chart.line.uptrend.xyaxis") }
-            PositionTab(signalText: signalText, lastEval: lastEval)
-                .tabItem { Label("포지션", systemImage: "list.bullet.rectangle") }
-            SignalTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval)
-                .tabItem { Label("신호", systemImage: "waveform.path.ecg") }
-            AnalysisTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval)
-                .tabItem { Label("분석", systemImage: "chart.bar.xaxis") }
-            NewsTab(signalText: signalText, lastEval: lastEval)
-                .tabItem { Label("뉴스", systemImage: "newspaper") }
-            SettingsView()
-                .tabItem { Label("설정", systemImage: "gearshape") }
+        VStack(spacing: 0) {
+            Group {
+                switch tab {
+                case 0: ChartTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account)
+                case 1: PositionTab(signalText: signalText, lastEval: lastEval, account: account)
+                case 2: SignalTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account)
+                case 3: AnalysisTab(coins: coins, symbol: $symbol, signalText: signalText, lastEval: lastEval, account: account)
+                case 4: NewsTab(signalText: signalText, lastEval: lastEval, account: account)
+                default: SettingsView()
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            HStack(spacing: 0) {
+                tabButton(0, "차트", "chart.line.uptrend.xyaxis")
+                tabButton(1, "포지션", "list.bullet.rectangle")
+                tabButton(2, "신호", "waveform.path.ecg")
+                tabButton(3, "분석", "chart.bar.xaxis")
+                tabButton(4, "뉴스", "newspaper")
+                tabButton(5, "설정", "gearshape")
+            }
+            .padding(.top, 8)
+            .background(Color(white: 0.08))
         }
         .tint(teal)
         .background(Color.black)
@@ -429,6 +546,7 @@ struct ContentView: View {
         .task {
             var prevPrices: [String: Double] = [:]
             while !Task.isCancelled {
+                if let fetchedAccount = await AccountService.fetch() { account = fetchedAccount }
                 if let fetched = try? await MarketService.fetchMajors() {
                     coins = fetched
                     lastEval = Date()
@@ -460,6 +578,7 @@ struct ContentView: View {
 struct DeskHeader: View {
     var signalText: String = "신호 감지 · 체크리스트 확인 중"
     var lastEval: Date? = nil
+    var account: AccountState = AccountState()
 
     var body: some View {
         VStack(spacing: 10) {
@@ -487,11 +606,11 @@ struct DeskHeader: View {
                     .overlay(Capsule().stroke(Color.gray.opacity(0.5)))
             }
             HStack(spacing: 0) {
-                accountCell(title: "자산 (USDT)", value: "$100", sub: "오늘 +0.00$")
+                accountCell(title: "자산 (USDT)", value: fmtMoney(account.equity), sub: account.synced ? "웹 데스크 연동" : "오늘 +0.00$")
                 Divider().frame(height: 44).background(Color.gray.opacity(0.4))
-                accountCell(title: "가용 잔고", value: "$100", sub: "사용 증거금 $0")
+                accountCell(title: "가용 잔고", value: fmtMoney(account.available), sub: "사용 증거금 \(fmtMoney(account.usedMargin))")
                 Divider().frame(height: 44).background(Color.gray.opacity(0.4))
-                accountCell(title: "미실현 PnL", value: "+0.00$", sub: "포지션 없음")
+                accountCell(title: "미실현 PnL", value: fmtMoney(account.unrealizedPnl), sub: account.positionText)
             }
             .padding(.vertical, 8)
             .background(Color.white.opacity(0.05))
@@ -522,6 +641,7 @@ struct ChartTab: View {
     @Binding var symbol: String
     var signalText: String
     var lastEval: Date?
+    var account: AccountState = AccountState()
     @State private var bar: String = "1m"
     @State private var candles: [Candle] = []
     @State private var flow = TradeFlow()
@@ -544,7 +664,7 @@ struct ChartTab: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    DeskHeader(signalText: signalText, lastEval: lastEval)
+                    DeskHeader(signalText: signalText, lastEval: lastEval, account: account)
 
                     HStack {
                         Text("\(symbol) / USDT · \(barLabel)")
@@ -930,25 +1050,30 @@ struct RSIPanelView: View {
 struct PositionTab: View {
     var signalText: String
     var lastEval: Date?
+    var account: AccountState = AccountState()
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    DeskHeader(signalText: signalText, lastEval: lastEval)
+                    DeskHeader(signalText: signalText, lastEval: lastEval, account: account)
                     VStack(alignment: .leading, spacing: 10) {
                         Text("포지션").font(.headline).foregroundColor(.white)
                         HStack {
-                            Text("열린 포지션 없음 · 관망 중").foregroundColor(.gray)
+                            Text(account.positionRows.isEmpty ? "열린 포지션 없음 · 관망 중" : account.positionText)
+                                .foregroundColor(account.positionRows.isEmpty ? .gray : .white)
                             Spacer()
-                            Text("다음 신호 대기").font(.caption).foregroundColor(teal)
+                            Text(account.synced ? "웹 연동" : "다음 신호 대기").font(.caption).foregroundColor(teal)
+                        }
+                        ForEach(Array(account.positionRows.enumerated()), id: \.offset) { _, item in
+                            row(item.0, item.1)
                         }
                         Divider().background(Color.gray.opacity(0.4))
-                        row("자산", "$100.00")
-                        row("가용 잔고", "$100.00")
-                        row("사용 증거금", "$0.00")
-                        row("미실현 PnL", "+$0.00 (ROE +0.00%)")
-                        row("실현 PnL", "+$0.00")
-                        row("누적 수수료", "$0.00")
+                        row("자산", fmtMoney(account.equity))
+                        row("가용 잔고", fmtMoney(account.available))
+                        row("사용 증거금", fmtMoney(account.usedMargin))
+                        row("미실현 PnL", fmtMoney(account.unrealizedPnl))
+                        row("실현 PnL", fmtMoney(account.realizedPnl))
+                        row("누적 수수료", fmtMoney(account.fees))
                         row("진입 방식", "풀 시드 · 다니엘 최종 승인")
                         row("레버리지", "BTC·ETH 25배 / SOL·XRP 20배 / 나머지 15배")
                         row("손절", "포지션 ROE -5% (레버리지 기준)")
@@ -961,8 +1086,14 @@ struct PositionTab: View {
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("다니엘 판단 기록").font(.headline).foregroundColor(.white)
-                        Text("신호가 통과하면 다니엘이 승인/거절 이유를 기록해. 15분 내 판단 없으면 만료돼.")
-                            .font(.subheadline).foregroundColor(.gray)
+                        if account.decisions.isEmpty {
+                            Text("신호가 통과하면 다니엘이 승인/거절 이유를 기록해. 15분 내 판단 없으면 만료돼.")
+                                .font(.subheadline).foregroundColor(.gray)
+                        } else {
+                            ForEach(Array(account.decisions.enumerated()), id: \.offset) { _, item in
+                                Text(item).font(.subheadline).foregroundColor(.white)
+                            }
+                        }
                     }
                     .padding(14)
                     .background(Color.white.opacity(0.05))
@@ -970,8 +1101,14 @@ struct PositionTab: View {
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("체결 기록").font(.headline).foregroundColor(.white)
-                        Text("아직 체결이 없어.")
-                            .font(.subheadline).foregroundColor(.gray)
+                        if account.fills.isEmpty {
+                            Text("아직 체결이 없어.")
+                                .font(.subheadline).foregroundColor(.gray)
+                        } else {
+                            ForEach(Array(account.fills.enumerated()), id: \.offset) { _, item in
+                                Text(item).font(.subheadline).foregroundColor(.white)
+                            }
+                        }
                     }
                     .padding(14)
                     .background(Color.white.opacity(0.05))
@@ -1002,6 +1139,7 @@ struct SignalTab: View {
     @Binding var symbol: String
     var signalText: String
     var lastEval: Date?
+    var account: AccountState = AccountState()
     @State private var scores: [String: SMCResult] = [:]
     @State private var flows: [String: TradeFlow] = [:]
 
@@ -1009,7 +1147,7 @@ struct SignalTab: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    DeskHeader(signalText: signalText, lastEval: lastEval)
+                    DeskHeader(signalText: signalText, lastEval: lastEval, account: account)
                     Text("신호 피드 · 메이저 16개 · 점수 9 이상 + 상위 방향 일치 시 다니엘 판단 대기")
                         .font(.caption).foregroundColor(.gray)
                     ForEach(coins) { coin in
@@ -1087,6 +1225,7 @@ struct AnalysisTab: View {
     @Binding var symbol: String
     var signalText: String
     var lastEval: Date?
+    var account: AccountState = AccountState()
     @State private var extra = MarketExtra()
     @State private var flow = TradeFlow()
 
@@ -1094,7 +1233,7 @@ struct AnalysisTab: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    DeskHeader(signalText: signalText, lastEval: lastEval)
+                    DeskHeader(signalText: signalText, lastEval: lastEval, account: account)
 
                     VStack(alignment: .leading, spacing: 8) {
                         Text("청산맵 · \(symbol) (추정)")
@@ -1178,6 +1317,7 @@ struct AnalysisTab: View {
 struct NewsTab: View {
     var signalText: String
     var lastEval: Date?
+    var account: AccountState = AccountState()
     @State private var items: [NewsItem] = []
     @State private var loading = true
     @State private var filter: String = "전체"
@@ -1191,7 +1331,7 @@ struct NewsTab: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
-                    DeskHeader(signalText: signalText, lastEval: lastEval)
+                    DeskHeader(signalText: signalText, lastEval: lastEval, account: account)
 
                     VStack(alignment: .leading, spacing: 6) {
                         Text("뉴스 · 이슈 게이트").font(.headline).foregroundColor(.white)
