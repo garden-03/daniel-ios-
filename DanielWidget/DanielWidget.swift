@@ -24,7 +24,7 @@ enum WidgetService {
     static let ntfyURL = URL(string: "https://ntfy.sh/daniel-desk-7f3k9x2m/json?poll=1&since=10m")!
     static let stateURLs: [String] = [
         "https://jsonblob.com/api/jsonBlob/JSONBLOB_ID_PLACEHOLDER",
-        "https://superjsonblob.com/api/jsonBlob/SUPERJSONBLOB_ID_PLACEHOLDER",
+        "https://superjsonblob.com/api/jsonBlob/3dacdec1-4e8f-43d5-8707-9fb61d9636e3",
         "https://raw.githubusercontent.com/garden-03/daniel-ios-/main/state.json",
     ]
 

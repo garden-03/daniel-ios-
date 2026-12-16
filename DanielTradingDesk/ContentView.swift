@@ -654,7 +654,7 @@ enum AccountService {
     // 전부 읽어서 serverNow가 가장 최신인 것을 쓴다. 캐시로 옛 숫자를 붙잡지 않는다.
     static let stateURLs: [String] = [
         "https://jsonblob.com/api/jsonBlob/JSONBLOB_ID_PLACEHOLDER",
-        "https://superjsonblob.com/api/jsonBlob/SUPERJSONBLOB_ID_PLACEHOLDER",
+        "https://superjsonblob.com/api/jsonBlob/3dacdec1-4e8f-43d5-8707-9fb61d9636e3",
         "https://raw.githubusercontent.com/garden-03/daniel-ios-/main/state.json",
     ]
 
