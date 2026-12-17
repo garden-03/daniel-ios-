@@ -19,13 +19,11 @@ private struct OKXTicker: Decodable {
     let open24h: String
 }
 
-/// OKX 공개 API로 메이저 코인 무기한 선물 시세를 가져온다.
+/// OKX 공개 API로 대장 코인 무기한 선물 시세를 가져온다.
 /// 로그인이나 API 키 없이 동작한다. 데스크 본체와 같은 데이터 출처(OKX 대체)다.
 enum MarketService {
-    static let majors = [
-        "BTC", "ETH", "SOL", "XRP", "DOGE", "ADA", "LINK", "AVAX",
-        "LTC", "DOT", "NEAR", "UNI", "ATOM", "ARB", "OP", "SUI"
-    ]
+    // 대장 4개만 (웹 엔진 매매 대상과 동일)
+    static let majors = ["BTC", "ETH", "SOL", "XRP"]
 
     static func fetchMajors() async throws -> [CoinPrice] {
         let url = URL(string: "https://www.okx.com/api/v5/market/tickers?instType=SWAP")!

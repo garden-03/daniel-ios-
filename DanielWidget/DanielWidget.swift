@@ -18,6 +18,9 @@ struct DeskEntry: TimelineEntry {
     var avgEntry: Double = 0
     var margin: Double = 0
     var cashBalance: Double = 0
+    var serverNow: Double = 0
+    var synced: Bool = false
+    var isStale: Bool { synced && serverNow > 0 && Date().timeIntervalSince1970 - serverNow > 180 }
     var hasPosition: Bool { !direction.isEmpty }
     var isLong: Bool { direction == "long" }
 }
@@ -74,12 +77,14 @@ enum WidgetService {
                     if let nested = root[key] as? [String: Any] { root = nested; break }
                 }
             }
+            entry.synced = true
+            entry.serverNow = num(root["serverNow"]) ?? 0
             entry.equity = num(root["equity"]) ?? entry.equity
             entry.cashBalance = num(root["cashBalance"]) ?? 0
             entry.unrealizedPnl = num(root["unrealizedPnl"]) ?? 0
             if let pos = root["position"] as? [String: Any],
                let asset = (pos["asset"] as? String) ?? (pos["symbol"] as? String), !asset.isEmpty {
-                entry.asset = asset
+                entry.asset = asset.replacingOccurrences(of: "USDT", with: "").uppercased()
                 entry.direction = (pos["direction"] as? String) ?? ""
                 entry.leverage = num(pos["leverage"]) ?? 0
                 entry.price = num(pos["markPrice"]) ?? num(pos["avgEntryPrice"]) ?? 0
@@ -267,9 +272,9 @@ struct DanielWidgetView: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundColor(teal)
                 } else {
-                    Text("관망 중")
+                    Text(entry.isStale ? "연동 지연" : (entry.synced ? "관망 중" : "연동 대기"))
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.gray)
+                        .foregroundColor(entry.isStale ? .orange : .gray)
                 }
             }
             Spacer(minLength: 0)
@@ -336,9 +341,9 @@ struct DanielWidgetView: View {
                 }
             } else {
                 HStack {
-                    Text("관망 중 · 다음 신호 대기")
+                    Text(entry.isStale ? "연동 지연 · 마지막 숫자" : (entry.synced ? "관망 중 · 웹 엔진 자동매매" : "연동 대기 중"))
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.gray)
+                        .foregroundColor(entry.isStale ? .orange : .gray)
                     Spacer()
                     Text("자산 $\(fmtEquity(entry.equity))")
                         .font(.system(size: 11, weight: .semibold))
