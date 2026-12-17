@@ -1,2 +1,1 @@
-import SwiftUI
-// 사용하지 않는 옛 화면. 네이티브 탭(ContentView)으로 대체됨.
+// 기록용 앱 리빌딩으로 역할별 파일(App/Models/Services/ViewModels/Views)로 이동했습니다.
